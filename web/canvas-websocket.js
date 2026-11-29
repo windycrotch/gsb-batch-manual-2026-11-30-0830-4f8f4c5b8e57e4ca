@@ -5,11 +5,6 @@
 document.addEventListener("DOMContentLoaded", function () {
     "use strict";
 
-    const allocImageData = {};
-    const allocOffscreenCanvas = {};
-    const allocGradient = {};
-    const allocPattern = {};
-
     const enumRepetition = ["repeat", "repeat-x", "repeat-y", "no-repeat"];
 
     const enumCompositeOperation = [
@@ -67,6 +62,15 @@ document.addEventListener("DOMContentLoaded", function () {
     function webSocketCanvas(canvas, config) {
         const ctx = canvas.getContext("2d");
         const webSocket = new WebSocket(config.drawUrl);
+        // Each connection owns its own resource table: IDs are assigned per
+        // session by the server, and a reconnect must not inherit objects
+        // that were allocated for the previous connection.
+        const alloc = {
+            imageData: {},
+            offscreenCanvas: {},
+            gradient: {},
+            pattern: {}
+        };
         let handlers = {};
         webSocket.binaryType = "arraybuffer";
         webSocket.addEventListener("open", function () {
@@ -77,6 +81,10 @@ document.addEventListener("DOMContentLoaded", function () {
         });
         webSocket.addEventListener("close", function () {
             removeEventListeners(canvas, handlers);
+            // The resources of the closed session are released together with
+            // its resource table. The next session starts from a clean state
+            // and uses resource IDs that the server never handed out before.
+            clearAllocations(alloc);
             if (!config.reconnectInterval) {
                 return;
             }
@@ -89,7 +97,7 @@ document.addEventListener("DOMContentLoaded", function () {
             let offset = 0;
             const len = data.byteLength;
             while (offset < len) {
-                offset += draw(ctx, new DataView(data, offset));
+                offset += draw(ctx, alloc, new DataView(data, offset));
             }
         });
     }
@@ -249,6 +257,26 @@ document.addEventListener("DOMContentLoaded", function () {
         });
     }
 
+    // clearAllocations drops every client-side resource that was allocated
+    // by drawing commands (ImageData, offscreen canvases, gradients and
+    // patterns) of a session. It is called when the session ends, so a canvas
+    // that reconnects starts with no stale resources that could be referenced
+    // by the new session's draw commands.
+    function clearAllocations(alloc) {
+        Object.keys(alloc.imageData).forEach(function (id) {
+            delete alloc.imageData[id];
+        });
+        Object.keys(alloc.offscreenCanvas).forEach(function (id) {
+            delete alloc.offscreenCanvas[id];
+        });
+        Object.keys(alloc.gradient).forEach(function (id) {
+            delete alloc.gradient[id];
+        });
+        Object.keys(alloc.pattern).forEach(function (id) {
+            delete alloc.pattern[id];
+        });
+    }
+
     function disableContextMenu(canvas) {
         canvas.addEventListener("contextmenu", function (e) {
             e.preventDefault();
@@ -272,7 +300,7 @@ document.addEventListener("DOMContentLoaded", function () {
         return modifiers;
     }
 
-    function draw(ctx, data) {
+    function draw(ctx, alloc, data) {
         switch (data.getUint8(0)) {
             case 1:
                 ctx.arc(
@@ -311,12 +339,12 @@ document.addEventListener("DOMContentLoaded", function () {
                 const buffer = data.buffer.slice(bufferOffset, bufferOffset + len);
                 const array = new Uint8ClampedArray(buffer);
                 const imageData = new ImageData(array, width, height);
-                allocImageData[id] = imageData;
+                alloc.imageData[id] = imageData;
                 const offCanvas = document.createElement("canvas");
                 offCanvas.width = width;
                 offCanvas.height = height;
                 offCanvas.getContext("2d").putImageData(imageData, 0, 0);
-                allocOffscreenCanvas[id] = offCanvas;
+                alloc.offscreenCanvas[id] = offCanvas;
                 return 13 + len;
             }
             case 9: {
@@ -325,14 +353,14 @@ document.addEventListener("DOMContentLoaded", function () {
                 const y0 = data.getFloat64(13);
                 const x1 = data.getFloat64(21);
                 const y1 = data.getFloat64(29);
-                allocGradient[id] = ctx.createLinearGradient(x0, y0, x1, y1);
+                alloc.gradient[id] = ctx.createLinearGradient(x0, y0, x1, y1);
                 return 37;
             }
             case 10: {
                 const id = data.getUint32(1);
-                const image = allocOffscreenCanvas[data.getUint32(5)];
+                const image = alloc.offscreenCanvas[data.getUint32(5)];
                 const repetition = enumRepetition[data.getUint8(9)];
-                allocPattern[id] = ctx.createPattern(image, repetition);
+                alloc.pattern[id] = ctx.createPattern(image, repetition);
                 return 10;
             }
             case 11: {
@@ -343,11 +371,11 @@ document.addEventListener("DOMContentLoaded", function () {
                 const x1 = data.getFloat64(29);
                 const y1 = data.getFloat64(37);
                 const r1 = data.getFloat64(45);
-                allocGradient[id] = ctx.createRadialGradient(x0, y0, r0, x1, y1, r1);
+                alloc.gradient[id] = ctx.createRadialGradient(x0, y0, r0, x1, y1, r1);
                 return 53;
             }
             case 13:
-                ctx.drawImage(allocOffscreenCanvas[data.getUint32(1)],
+                ctx.drawImage(alloc.offscreenCanvas[data.getUint32(1)],
                     data.getFloat64(5), data.getFloat64(13));
                 return 21;
             case 14:
@@ -380,7 +408,7 @@ document.addEventListener("DOMContentLoaded", function () {
             }
             case 20: {
                 const id = data.getUint32(1);
-                const gradient = allocGradient[id];
+                const gradient = alloc.gradient[id];
                 gradient.addColorStop(data.getFloat64(5), getRGBA(data, 13));
                 return 17;
             }
@@ -388,12 +416,12 @@ document.addEventListener("DOMContentLoaded", function () {
                 const id = data.getUint32(1);
                 const offset = data.getFloat64(5);
                 const color = getString(data, 13);
-                const gradient = allocGradient[id];
+                const gradient = alloc.gradient[id];
                 gradient.addColorStop(offset, color.value);
                 return 13 + color.byteLen;
             }
             case 22:
-                ctx.fillStyle = allocGradient[data.getUint32(1)];
+                ctx.fillStyle = alloc.gradient[data.getUint32(1)];
                 return 5;
             case 23:
                 ctx.globalAlpha = data.getFloat64(1);
@@ -405,11 +433,11 @@ document.addEventListener("DOMContentLoaded", function () {
                 ctx.imageSmoothingEnabled = !!data.getUint8(1);
                 return 2;
             case 26:
-                ctx.strokeStyle = allocGradient[data.getUint32(1)];
+                ctx.strokeStyle = alloc.gradient[data.getUint32(1)];
                 return 5;
             case 27: {
                 const id = data.getUint32(1);
-                allocPattern[id] = null;
+                alloc.pattern[id] = null;
                 return 5;
             }
             case 28:
@@ -429,7 +457,7 @@ document.addEventListener("DOMContentLoaded", function () {
                 return 9;
             case 33: {
                 const id = data.getUint32(1);
-                allocGradient[id] = null;
+                alloc.gradient[id] = null;
                 return 5;
             }
             case 34:
@@ -439,7 +467,7 @@ document.addEventListener("DOMContentLoaded", function () {
                 ctx.moveTo(data.getFloat64(1), data.getFloat64(9));
                 return 17;
             case 36:
-                ctx.putImageData(allocImageData[data.getUint32(1)],
+                ctx.putImageData(alloc.imageData[data.getUint32(1)],
                     data.getFloat64(5), data.getFloat64(13));
                 return 21;
             case 37:
@@ -550,18 +578,18 @@ document.addEventListener("DOMContentLoaded", function () {
                 return 1 + color.byteLen;
             }
             case 62:
-                ctx.putImageData(allocImageData[data.getUint32(1)],
+                ctx.putImageData(alloc.imageData[data.getUint32(1)],
                     data.getFloat64(5), data.getFloat64(13),
                     data.getFloat64(21), data.getFloat64(29),
                     data.getFloat64(37), data.getFloat64(45));
                 return 53;
             case 63:
-                ctx.drawImage(allocOffscreenCanvas[data.getUint32(1)],
+                ctx.drawImage(alloc.offscreenCanvas[data.getUint32(1)],
                     data.getFloat64(5), data.getFloat64(13),
                     data.getFloat64(21), data.getFloat64(29));
                 return 37;
             case 64:
-                ctx.drawImage(allocOffscreenCanvas[data.getUint32(1)],
+                ctx.drawImage(alloc.offscreenCanvas[data.getUint32(1)],
                     data.getFloat64(5), data.getFloat64(13),
                     data.getFloat64(21), data.getFloat64(29),
                     data.getFloat64(37), data.getFloat64(45),
@@ -569,19 +597,19 @@ document.addEventListener("DOMContentLoaded", function () {
                 return 69;
             case 65: {
                 const id = data.getUint32(1);
-                allocImageData[id] = null;
-                allocOffscreenCanvas[id] = null;
+                alloc.imageData[id] = null;
+                alloc.offscreenCanvas[id] = null;
                 return 5;
             }
             case 66:
-                ctx.fillStyle = allocPattern[data.getUint32(1)];
+                ctx.fillStyle = alloc.pattern[data.getUint32(1)];
                 return 5;
             case 67:
-                ctx.strokeStyle = allocPattern[data.getUint32(1)];
+                ctx.strokeStyle = alloc.pattern[data.getUint32(1)];
                 return 5;
             case 68: {
                 const id = data.getUint32(1);
-                allocImageData[id] = ctx.getImageData(
+                alloc.imageData[id] = ctx.getImageData(
                     data.getFloat64(5), data.getFloat64(13),
                     data.getFloat64(21), data.getFloat64(29));
                 return 37;

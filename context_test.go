@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -997,6 +998,72 @@ func TestUseAfterRelease(t *testing.T) {
 			ctx := newContext(nil, nil, nil)
 			tt.draw(ctx)
 		})
+	}
+}
+
+func TestFlushAfterSessionEnded(t *testing.T) {
+	draws := make(chan []byte)
+	ctx := newContext(draws, nil, nil)
+	done := make(chan struct{})
+	ctx.done = done
+	close(done)
+
+	flushed := make(chan struct{})
+	go func() {
+		defer close(flushed)
+		// Flush must return without a reader and without panicking.
+		ctx.FillRect(1, 2, 3, 4)
+		ctx.Flush()
+		ctx.SetFillStyle(color.White)
+		ctx.Flush()
+	}()
+	select {
+	case <-flushed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Flush blocked after the session ended")
+	}
+
+	if len(ctx.buf.bytes) != 0 {
+		t.Errorf("buffer was not reset after Flush, %d bytes left", len(ctx.buf.bytes))
+	}
+	select {
+	case got := <-draws:
+		t.Errorf("unexpected draw message after session end: % x", got)
+	default:
+	}
+}
+
+func TestSessionContextIDsAreShared(t *testing.T) {
+	done := make(chan struct{})
+	ctx1 := newSessionContext(nil, nil, done, nil)
+	ctx2 := newSessionContext(nil, nil, done, nil)
+
+	g1 := ctx1.CreateLinearGradient(0, 0, 0, 0)
+	g2 := ctx2.CreateLinearGradient(0, 0, 0, 0)
+	if g1.id == g2.id {
+		t.Errorf("gradient ID %d handed out by two sessions", g1.id)
+	}
+
+	img1 := ctx1.GetImageData(0, 0, 1, 1)
+	img2 := ctx2.GetImageData(0, 0, 1, 1)
+	if img1.id == img2.id {
+		t.Errorf("image data ID %d handed out by two sessions", img1.id)
+	}
+
+	p1 := ctx1.CreatePattern(img1, PatternRepeat)
+	p2 := ctx2.CreatePattern(img2, PatternRepeat)
+	if p1.id == p2.id {
+		t.Errorf("pattern ID %d handed out by two sessions", p1.id)
+	}
+}
+
+func TestNonSessionContextIDsStartAtZero(t *testing.T) {
+	ctx := newContext(nil, nil, nil)
+	if got := ctx.CreateLinearGradient(0, 0, 0, 0).id; got != 0 {
+		t.Errorf("first gradient ID = %d, want 0", got)
+	}
+	if got := ctx.GetImageData(0, 0, 1, 1).id; got != 0 {
+		t.Errorf("first image data ID = %d, want 0", got)
 	}
 }
 

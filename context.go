@@ -13,6 +13,7 @@ package canvas
 import (
 	"image"
 	"image/color"
+	"sync/atomic"
 )
 
 // Context is the server-side drawing context for a client-side canvas. It
@@ -22,11 +23,18 @@ import (
 // The Context for a client-server connection is obtained from the parameter
 // of the run function that was passed to ListenAndServe, ListenAndServeTLS,
 // or NewServeMux.
+//
+// When the client connection is closed, a CloseEvent is delivered on the
+// Events channel. The run function should then return; calling drawing
+// methods or Flush after the connection is gone is safe but has no effect.
 type Context struct {
 	opts   *Options
 	draws  chan<- []byte
 	events <-chan Event
-	buf    buffer
+	// done is closed when the client connection of the session is gone.
+	// It is nil for contexts that are not bound to a client session.
+	done <-chan struct{}
+	buf  buffer
 
 	imageDataIDs idGenerator
 	gradientIDs  idGenerator
@@ -39,6 +47,22 @@ func newContext(draws chan<- []byte, events <-chan Event, opts *Options) *Contex
 		draws:  draws,
 		events: events,
 	}
+}
+
+// newSessionContext creates the context for a single client session.
+//
+// The resource ID generators of the context share process-wide counters, so
+// the IDs handed out in a new session never overlap with IDs of an earlier
+// session whose resources may still be known to the reconnecting client.
+// Resource IDs of contexts created by newContext, which are not tied to a
+// session, still start at zero.
+func newSessionContext(draws chan<- []byte, events <-chan Event, done <-chan struct{}, opts *Options) *Context {
+	ctx := newContext(draws, events, opts)
+	ctx.done = done
+	ctx.imageDataIDs.shared = &imageDataIDCounter
+	ctx.gradientIDs.shared = &gradientIDCounter
+	ctx.patternIDs.shared = &patternIDCounter
+	return ctx
 }
 
 // Events returns a channel of events sent by the client.
@@ -982,16 +1006,53 @@ func (ctx *Context) GetImageData(sx, sy, sw, sh float64) *ImageData {
 //
 // Nothing is displayed on the client canvas until Flush is called.
 // An animation loop usually has one flush per animation frame.
+//
+// If the client connection of the session has already been lost, Flush
+// discards the buffered operations instead of blocking or panicking. This
+// lets a draw function that is still running after a disconnect finish its
+// current frame; it is expected to observe a CloseEvent on the Events channel
+// and return.
 func (ctx *Context) Flush() {
-	ctx.draws <- ctx.buf.bytes
+	if ctx.done == nil {
+		ctx.draws <- ctx.buf.bytes
+		ctx.buf.reset()
+		return
+	}
+	select {
+	case <-ctx.done:
+		// The session is over; nobody will read the buffered operations.
+	default:
+		select {
+		case ctx.draws <- ctx.buf.bytes:
+		case <-ctx.done:
+		}
+	}
 	ctx.buf.reset()
 }
 
 type idGenerator struct {
 	next uint32
+	// shared is an optional process-wide counter. Session contexts use it so
+	// that resource IDs are never reused across sessions: a reconnecting
+	// client may still hold references to resources of a previous session.
+	// For a generator without a shared counter, IDs simply start at zero.
+	shared *atomic.Uint32
 }
 
+// Session-wide resource ID counters. They are global on purpose: a new
+// session must not hand out IDs that a previous session may have used,
+// because the browser could still refer to those resources after a
+// reconnect.
+var (
+	imageDataIDCounter atomic.Uint32
+	gradientIDCounter  atomic.Uint32
+	patternIDCounter   atomic.Uint32
+)
+
 func (g *idGenerator) generateID() uint32 {
+	if g.shared != nil {
+		return g.shared.Add(1) - 1
+	}
 	id := g.next
 	g.next++
 	return id
