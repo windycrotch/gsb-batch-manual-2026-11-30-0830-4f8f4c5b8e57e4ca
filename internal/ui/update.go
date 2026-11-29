@@ -254,7 +254,21 @@ func (m Model) handleUpdatePlaylistMessage(msg types.UpdatePlaylistMsg) (tea.Mod
 }
 
 func (m Model) handleSearchAndDownloadMusicMessage(msg types.SearchAndDownloadMusicMsg) (tea.Model, tea.Cmd) {
+	if msg.PlaybackGeneration != 0 && msg.PlaybackGeneration != m.playbackGeneration {
+		// The request that produced this message has been superseded (user
+		// skipped or started another track). Keep the resolved address so a
+		// later play can reuse it, release the player it created, and ignore
+		// the result otherwise.
+		m.cacheStreamAndDuration(msg.VideoID, msg.StreamAndDuration)
+		if msg.Player != nil {
+			_ = msg.Player.Close()
+		}
+		return m, nil
+	}
 	if msg.Err != nil {
+		if errors.Is(msg.Err, context.Canceled) {
+			return m, nil
+		}
 		slog.Error(msg.Err.Error())
 		alertCmd := m.Alert.NewAlertCmd(bubbleup.ErrorKey, msg.Err.Error())
 		return m, alertCmd
@@ -270,13 +284,14 @@ func (m Model) handleSearchAndDownloadMusicMessage(msg types.SearchAndDownloadMu
 		_ = msg.Player.Close()
 		return m, nil
 	}
-	if m.SelectedTrack.Track.DurationSeconds == 0 && msg.StreamAndDuration.Duration != "" {
+	if m.SelectedTrack.Track.DurationSeconds == 0 && msg.StreamAndDuration != nil && msg.StreamAndDuration.Duration != "" {
 		if duration, err := strconv.ParseInt(msg.StreamAndDuration.Duration, 10, 64); err == nil {
 			m.SelectedTrack.Track.DurationSeconds = int32(duration)
 		} else {
 			slog.Error(err.Error())
 		}
 	}
+	m.cacheStreamAndDuration(msg.VideoID, msg.StreamAndDuration)
 	likedCmd := func() tea.Msg {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -305,7 +320,7 @@ func (m Model) handleSearchAndDownloadMusicMessage(msg types.SearchAndDownloadMu
 		prefetchCtx, cancel := context.WithCancel(context.Background())
 		m.prefetchCancel = cancel
 		nextTrackStreamURLAndDurationCMD = func() tea.Msg {
-			streamAndDuration, err := youtube.GetStreamURLAndDuration(prefetchCtx, nextTrack.Track.VideoId, m.CoreDepsPath.YtDlp)
+			streamAndDuration, err := youtube.PrefetchStreamURL(prefetchCtx, nextTrack.Track.VideoId, m.CoreDepsPath.YtDlp)
 			if prefetchCtx.Err() != nil {
 				return nil
 			}
@@ -326,6 +341,55 @@ func (m Model) handleSearchAndDownloadMusicMessage(msg types.SearchAndDownloadMu
 	}
 	m.PlayerProcess = msg.Player
 	return m, tea.Batch(likedCmd, nextTrackStreamURLAndDurationCMD)
+}
+
+// cacheStreamAndDuration stores a freshly resolved stream address on the
+// matching track in the selected track, queue and playback context so that
+// repeat plays within StreamURLMaxAge can reuse it instead of asking yt-dlp
+// again.
+func (m *Model) cacheStreamAndDuration(videoID string, streamAndDuration *types.StreamAndDuration) {
+	if streamAndDuration == nil || streamAndDuration.URL == "" || videoID == "" {
+		return
+	}
+	match := func(track *types.PlaylistTrackObject) bool {
+		return track != nil && track.Track != nil && track.Track.VideoId == videoID
+	}
+	if m.SelectedTrack != nil && match(&m.SelectedTrack.PlaylistTrackObject) {
+		cached := *streamAndDuration
+		m.SelectedTrack.StreamAndDuration = &cached
+	}
+	if m.Queue != nil {
+		for _, track := range m.Queue.AllTracks() {
+			if match(track) {
+				cached := *streamAndDuration
+				track.StreamAndDuration = &cached
+				m.Queue.UpdateTrack(track)
+			}
+		}
+	}
+	for _, track := range m.PlaybackContext {
+		if match(track) {
+			cached := *streamAndDuration
+			track.StreamAndDuration = &cached
+		}
+	}
+	if m.streamURLCache == nil {
+		m.streamURLCache = make(map[string]*types.StreamAndDuration)
+	}
+	cached := *streamAndDuration
+	m.streamURLCache[videoID] = &cached
+}
+
+// lookupStreamURLCache returns a still-fresh cached address for the video, or nil.
+func (m *Model) lookupStreamURLCache(videoID string) *types.StreamAndDuration {
+	if videoID == "" || m.streamURLCache == nil {
+		return nil
+	}
+	cached, ok := m.streamURLCache[videoID]
+	if !ok || !cached.IsFresh(youtube.StreamURLMaxAge) {
+		return nil
+	}
+	return cached
 }
 
 func (m Model) handleNextTrackMessage(msg types.NextTrackMsg) (tea.Model, tea.Cmd) {
@@ -361,6 +425,9 @@ func (m Model) handleNextTrackMessage(msg types.NextTrackMsg) (tea.Model, tea.Cm
 			track.StreamAndDuration = &msg.Result.StreamAndDuration
 			break
 		}
+	}
+	if msg.Result.StreamAndDuration.URL != "" {
+		m.cacheStreamAndDuration(msg.Result.TrackID, &msg.Result.StreamAndDuration)
 	}
 
 	return m, m.SyncQueueList()
@@ -1660,11 +1727,11 @@ func (m Model) HandleMusicPausePlay() (Model, tea.Cmd) {
 	if m.PlayerProcess == nil {
 		return m, nil
 	}
-	if m.PlayerProcess.OtoPlayer == nil {
+	if m.PlayerProcess.AudioPlayer == nil {
 		return m, nil
 	}
-	if m.PlayerProcess.OtoPlayer.IsPlaying() {
-		m.PlayerProcess.OtoPlayer.Pause()
+	if m.PlayerProcess.AudioPlayer.IsPlaying() {
+		m.PlayerProcess.AudioPlayer.Pause()
 
 		if m.DBusConn != nil {
 			dbusErr := m.DBusConn.Props.Set("org.mpris.MediaPlayer2.Player",
@@ -1690,7 +1757,7 @@ func (m Model) HandleMusicPausePlay() (Model, tea.Cmd) {
 		}
 	}
 
-	m.PlayerProcess.OtoPlayer.Play()
+	m.PlayerProcess.AudioPlayer.Play()
 	return m, nil
 }
 
@@ -2369,6 +2436,10 @@ func (m Model) getPlaylistItems(playlistID string) tea.Cmd {
 	}
 }
 
+// playbackCommand starts a playback request. It is a package variable so tests
+// can observe the track (including any reused stream URL) handed to playback.
+var playbackCommand = youtube.SearchAndDownloadMusicForGeneration
+
 func (m Model) PlaySelectedMusic(selectedMusic types.PlaylistTrackObject) (Model, tea.Cmd) {
 	if selectedMusic.Track == nil {
 		return m, nil
@@ -2396,7 +2467,15 @@ func (m Model) PlaySelectedMusic(selectedMusic types.PlaylistTrackObject) (Model
 
 	playCtx, cancel := context.WithCancel(context.Background())
 	m.playbackCancel = cancel
-	cmd := youtube.SearchAndDownloadMusic(playCtx, &selectedMusic, m.CoreDepsPath)
+	m.playbackGeneration++
+	generation := m.playbackGeneration
+	// Reuse a still-fresh address resolved by an earlier play (or prefetch) of
+	// this video even if the caller handed us a copy of the track without it.
+	if streamAndDuration := m.lookupStreamURLCache(selectedMusic.Track.VideoId); streamAndDuration != nil &&
+		(selectedMusic.StreamAndDuration == nil || !selectedMusic.StreamAndDuration.IsFresh(youtube.StreamURLMaxAge)) {
+		selectedMusic.StreamAndDuration = streamAndDuration
+	}
+	cmd := playbackCommand(playCtx, &selectedMusic, m.CoreDepsPath, generation)
 	m.CurrentLyrics = nil
 	m.LyricsView.SetContent("")
 

@@ -6,7 +6,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ebitengine/oto/v3"
 	musicpb "github.com/kumneger0/yt-tracks/gen"
 )
 
@@ -75,6 +74,9 @@ type SearchAndDownloadMusicMsg struct {
 	VideoID           string
 	Err               error
 	StreamAndDuration *StreamAndDuration
+	// PlaybackGeneration identifies which playback request produced this
+	// message. The UI drops messages from superseded requests.
+	PlaybackGeneration uint64
 }
 
 type StreamAndDuration struct {
@@ -100,9 +102,17 @@ type NextTrackMsg struct {
 }
 
 type Player struct {
-	OtoPlayer         *oto.Player
+	AudioPlayer       AudioPlayer
 	Close             func() error
 	ByteCounterReader *ByteCounterReader
+}
+
+// AudioPlayer is the subset of the audio backend the UI drives. It is an
+// interface so playback wiring can be tested without an audio device.
+type AudioPlayer interface {
+	Play()
+	Pause()
+	IsPlaying() bool
 }
 
 type ByteCounterReader struct {

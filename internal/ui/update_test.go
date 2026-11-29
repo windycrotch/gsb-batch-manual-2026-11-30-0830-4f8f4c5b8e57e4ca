@@ -12,6 +12,7 @@ import (
 	musicpb "github.com/kumneger0/yt-tracks/gen"
 	"github.com/kumneger0/yt-tracks/internal/queue"
 	"github.com/kumneger0/yt-tracks/internal/types"
+	"github.com/kumneger0/yt-tracks/internal/youtube"
 	"go.dalton.dog/bubbleup"
 )
 
@@ -986,5 +987,139 @@ func TestUpdate_PrefetchCancelOnPlaybackChange(t *testing.T) {
 	}
 	if updated.prefetchCancel != nil {
 		t.Fatal("expected prefetchCancel to be cleared after PlaySelectedMusic")
+	}
+}
+
+func TestHandleSearchAndDownloadMusicMessage_CanceledErrorIsSilent(t *testing.T) {
+	model := newTestModel()
+	model.playbackGeneration = 3
+
+	res, cmd := model.Update(types.SearchAndDownloadMusicMsg{
+		PlaybackGeneration: 3,
+		Err:                context.Canceled,
+	})
+	_ = res.(Model)
+
+	if cmd != nil {
+		t.Errorf("expected no alert for canceled playback, got cmd %v", cmd)
+	}
+}
+
+func TestHandleSearchAndDownloadMusicMessage_StaleGenerationIsDropped(t *testing.T) {
+	model := newTestModel()
+	model.playbackGeneration = 5
+	model.SelectedTrack = &SelectedTrack{
+		PlaylistTrackObject: types.PlaylistTrackObject{
+			Track: &musicpb.Song{VideoId: "new-track"},
+		},
+	}
+
+	closed := false
+	stalePlayer := &types.Player{
+		Close: func() error {
+			closed = true
+			return nil
+		},
+	}
+
+	res, cmd := model.Update(types.SearchAndDownloadMusicMsg{
+		PlaybackGeneration: 4, // superseded by generation 5
+		Player:             stalePlayer,
+		VideoID:            "old-track",
+		StreamAndDuration:  &types.StreamAndDuration{URL: "http://stale.example"},
+	})
+	updated := res.(Model)
+
+	if !closed {
+		t.Error("expected stale player to be closed")
+	}
+	if cmd != nil {
+		t.Error("expected no follow-up command for a stale playback result")
+	}
+	if updated.PlayerProcess != nil {
+		t.Error("expected stale playback result not to become the active player")
+	}
+}
+
+const (
+	cacheTrackVideoID = "cache-track"
+	cacheStreamURL    = "http://cache.example/stream"
+)
+
+func TestHandleSearchAndDownloadMusicMessage_CachesStreamURL(t *testing.T) {
+	model := newTestModel()
+	model.playbackGeneration = 1
+	model.SelectedTrack = &SelectedTrack{
+		PlaylistTrackObject: types.PlaylistTrackObject{
+			Track: &musicpb.Song{VideoId: cacheTrackVideoID},
+		},
+	}
+	queueTrack := &types.PlaylistTrackObject{Track: &musicpb.Song{VideoId: cacheTrackVideoID}}
+	model.Queue.AddTrack(queueTrack)
+
+	streamAndDuration := &types.StreamAndDuration{
+		URL:       cacheStreamURL,
+		Duration:  "200",
+		FetchedAt: time.Now(),
+	}
+	playerClosed := false
+	res, _ := model.Update(types.SearchAndDownloadMusicMsg{
+		PlaybackGeneration: 1,
+		Player: &types.Player{
+			Close: func() error {
+				playerClosed = true
+				return nil
+			},
+		},
+		VideoID:           cacheTrackVideoID,
+		StreamAndDuration: streamAndDuration,
+	})
+	updated := res.(Model)
+
+	if updated.SelectedTrack.StreamAndDuration == nil ||
+		updated.SelectedTrack.StreamAndDuration.URL != cacheStreamURL {
+		t.Errorf("expected selected track to cache stream URL, got %+v", updated.SelectedTrack.StreamAndDuration)
+	}
+	if cached := updated.lookupStreamURLCache(cacheTrackVideoID); cached == nil || cached.URL != cacheStreamURL {
+		t.Errorf("expected model cache to hold the stream URL, got %+v", cached)
+	}
+	if updated.PlayerProcess == nil {
+		t.Fatal("expected the accepted player to become active")
+	}
+	if err := updated.PlayerProcess.Close(); err != nil {
+		t.Fatalf("close returned error: %v", err)
+	}
+	if !playerClosed {
+		t.Error("expected active player to be closeable")
+	}
+}
+
+func TestPlaySelectedMusic_ReusesCachedStreamURL(t *testing.T) {
+	original := playbackCommand
+	t.Cleanup(func() { playbackCommand = original })
+
+	var captured *types.PlaylistTrackObject
+	playbackCommand = func(_ context.Context, track *types.PlaylistTrackObject, _ *youtube.CoreDepsPath, _ uint64) tea.Cmd {
+		captured = track
+		return func() tea.Msg { return nil }
+	}
+
+	model := newTestModel()
+	model.streamURLCache = map[string]*types.StreamAndDuration{
+		"reuse-me": {
+			URL:       "http://cached.example/stream",
+			Duration:  "120",
+			FetchedAt: time.Now(),
+		},
+	}
+
+	track := types.PlaylistTrackObject{Track: &musicpb.Song{VideoId: "reuse-me"}}
+	model.PlaySelectedMusic(track)
+
+	if captured == nil {
+		t.Fatal("expected playback command to be invoked")
+	}
+	if captured.StreamAndDuration == nil || captured.StreamAndDuration.URL != "http://cached.example/stream" {
+		t.Errorf("expected cached stream URL to be reused, got %+v", captured.StreamAndDuration)
 	}
 }

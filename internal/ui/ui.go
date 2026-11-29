@@ -77,6 +77,8 @@ type Model struct {
 	MainViewMode
 	PlayerProcess        *types.Player
 	playbackCancel       context.CancelFunc
+	playbackGeneration   uint64
+	streamURLCache       map[string]*types.StreamAndDuration
 	navigationCancel     context.CancelFunc
 	prefetchCancel       context.CancelFunc
 	SelectedTrack        *SelectedTrack
@@ -344,5 +346,5 @@ func removeListDefaults(listToRemoveDefaults *list.Model) {
 }
 
 func (m *Model) IsPlaying() bool {
-	return m != nil && m.PlayerProcess != nil && m.PlayerProcess.OtoPlayer != nil && m.PlayerProcess.OtoPlayer.IsPlaying()
+	return m != nil && m.PlayerProcess != nil && m.PlayerProcess.AudioPlayer != nil && m.PlayerProcess.AudioPlayer.IsPlaying()
 }
