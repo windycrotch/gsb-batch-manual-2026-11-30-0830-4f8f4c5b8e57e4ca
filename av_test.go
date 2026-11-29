@@ -22,7 +22,7 @@ func TestMp4Ffmpeg(t *testing.T) {
 	oldHome := os.Getenv("HOME")
 	os.Setenv("HOME", dir)
 	defer os.Setenv("HOME", oldHome)
-	defer func() { videos = nil; wallImages = nil }()
+	defer resetMedia()
 
 	mp4 := filepath.Join(dir, "sample.mp4")
 	// Generate a 1-second sample with ffmpeg: short video source + sine audio, H.264 (software encoder) + AAC
@@ -80,8 +80,10 @@ func TestMp4Ffmpeg(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("video play mp4 failed: %s", msg)
 	}
-	if len(videos) != 1 || videos[0].FPS == 0 || len(videos[0].Frames) < 5 {
-		t.Fatalf("mp4 playback registration is invalid: %+v", videos)
+	imgs, vs := currentMediaCopy()
+	_ = imgs
+	if len(vs) != 1 || vs[0].FPS == 0 || len(vs[0].Frames) < 5 {
+		t.Fatalf("mp4 playback registration is invalid: %+v", vs)
 	}
 	_, code = cmdVideo([]string{"stop", "1"})
 	if code != 0 {

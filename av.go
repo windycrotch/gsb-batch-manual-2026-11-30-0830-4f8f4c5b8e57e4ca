@@ -166,7 +166,45 @@ func mp4ToFrames(path string) (frames []WallImage, fps int, hasAudio bool, err e
 	return frames, fps, hasAudio, nil
 }
 
-func startAudio(path string) (*exec.Cmd, string) {
+// audioProcess abstracts the external audio player process so that the
+// lifecycle (start / kill / nil-out) can be exercised in tests without a real
+// ffplay or termux-media-player binary.
+type audioProcess interface {
+	Kill() error
+}
+
+// cmdAudioProcess adapts *exec.Cmd to audioProcess.
+type cmdAudioProcess struct {
+	cmd *exec.Cmd
+}
+
+func (c *cmdAudioProcess) Kill() error {
+	if c == nil || c.cmd == nil || c.cmd.Process == nil {
+		return nil
+	}
+	err := c.cmd.Process.Kill()
+	if len(c.cmd.Args) > 0 && strings.Contains(filepath.Base(c.cmd.Args[0]), "termux-media-player") {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		go func() {
+			defer cancel()
+			_ = exec.CommandContext(ctx, "termux-media-player", "stop").Run()
+		}()
+	}
+	return err
+}
+
+// audioKiller terminates an audio process. Swappable in tests.
+var audioKiller = stopAudio
+
+// audioStarter starts an external audio player for path, returning the process
+// handle and the player name. Swappable in tests.
+var audioStarter = startAudio
+
+// decodeVideoFrames extracts the ASCII frames of an mp4. Swappable in tests so
+// media lifecycle tests never need a real ffmpeg.
+var decodeVideoFrames = mp4ToFrames
+
+func startAudio(path string) (audioProcess, string) {
 	for _, argv := range audioPlayers() {
 		if _, err := exec.LookPath(argv[0]); err != nil {
 			continue
@@ -176,23 +214,16 @@ func startAudio(path string) (*exec.Cmd, string) {
 		if err := c.Start(); err != nil {
 			continue
 		}
-		return c, argv[0]
+		return &cmdAudioProcess{cmd: c}, argv[0]
 	}
 	return nil, ""
 }
 
-func stopAudio(c *exec.Cmd) {
-	if c == nil || c.Process == nil {
+func stopAudio(p audioProcess) {
+	if p == nil {
 		return
 	}
-	_ = c.Process.Kill()
-	if len(c.Args) > 0 && strings.Contains(filepath.Base(c.Args[0]), "termux-media-player") {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		go func() {
-			defer cancel()
-			_ = exec.CommandContext(ctx, "termux-media-player", "stop").Run()
-		}()
-	}
+	_ = p.Kill()
 }
 
 func avPath(p string) string {

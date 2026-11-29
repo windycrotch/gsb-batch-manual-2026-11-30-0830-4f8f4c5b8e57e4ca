@@ -380,7 +380,7 @@ func TestImgVideoCommands(t *testing.T) {
 	oldHome := os.Getenv("HOME")
 	os.Setenv("HOME", dir)
 	defer os.Setenv("HOME", oldHome)
-	defer func() { wallImages = nil; videos = nil }()
+	defer resetMedia()
 
 	art := "AA\n BB\n"
 	vid := "111\n111\n---\n222\n222\n"
@@ -395,19 +395,21 @@ func TestImgVideoCommands(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("img load failed: %s", msg)
 	}
-	if len(wallImages) != 1 || wallImages[0].X != 3 || wallImages[0].Y != 3 {
-		t.Fatalf("pasted pattern did not take effect: %+v", wallImages)
+	imgs0, _ := currentMediaCopy()
+	if len(imgs0) != 1 || imgs0[0].X != 3 || imgs0[0].Y != 3 {
+		t.Fatalf("pasted pattern did not take effect: %+v", imgs0)
 	}
-	if wallImages[0].W != 3 || wallImages[0].H != 2 {
-		t.Fatalf("wrong size: %+v", wallImages[0])
+	if imgs0[0].W != 3 || imgs0[0].H != 2 {
+		t.Fatalf("wrong size: %+v", imgs0)
 	}
 
 	_, code = cmdVideo([]string{"play", "vid.txt", "5", "5"})
 	if code != 0 {
 		t.Fatalf("video play failed")
 	}
-	if len(videos) != 1 || !videos[0].Playing || len(videos[0].Frames) != 2 {
-		t.Fatalf("video did not take effect: %+v", videos)
+	_, vs := currentMediaCopy()
+	if len(vs) != 1 || !vs[0].Playing || len(vs[0].Frames) != 2 {
+		t.Fatalf("video did not take effect: %+v", vs)
 	}
 	kt, _, im := imgLinkAt(5, 5)
 	if kt != 1 || im == nil {
@@ -415,15 +417,18 @@ func TestImgVideoCommands(t *testing.T) {
 	}
 
 	_, code = cmdVideo([]string{"stop", "1"})
-	if code != 0 || videos[0].Playing {
+	_, vs = currentMediaCopy()
+	if code != 0 || vs[0].Playing {
 		t.Fatalf("stop failed")
 	}
 	_, code = cmdVideo([]string{"remove", "1"})
-	if code != 0 || len(videos) != 0 {
+	_, vs = currentMediaCopy()
+	if code != 0 || len(vs) != 0 {
 		t.Fatalf("remove failed")
 	}
 	_, code = cmdImg([]string{"remove", "1"})
-	if code != 0 || len(wallImages) != 0 {
+	imgs, _ := currentMediaCopy()
+	if code != 0 || len(imgs) != 0 {
 		t.Fatalf("img remove failed")
 	}
 	if _, code := cmdImg([]string{"load", "not-exist.txt", "1", "1"}); code == 0 {
@@ -444,7 +449,7 @@ func TestRealMedia(t *testing.T) {
 	oldHome := os.Getenv("HOME")
 	os.Setenv("HOME", dir)
 	defer os.Setenv("HOME", oldHome)
-	defer func() { wallImages = nil; videos = nil }()
+	defer resetMedia()
 
 	// Create a real PNG (black on the left, white on the right); ASCII should show different brightness characters
 	pngBuf := &bytes.Buffer{}
@@ -493,8 +498,8 @@ func TestRealMedia(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("img load png failed: %s", msg)
 	}
-	if len(wallImages) != 1 || wallImages[0].H == 0 || wallImages[0].W == 0 {
-		t.Fatalf("png decode failed: %+v", wallImages)
+	if imgs, _ := currentMediaCopy(); len(imgs) != 1 || imgs[0].H == 0 || imgs[0].W == 0 {
+		t.Fatalf("png decode failed: %+v", imgs)
 	}
 
 	// video play .gif → manyframeplay
@@ -502,8 +507,8 @@ func TestRealMedia(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("video play gif failed")
 	}
-	if len(videos) != 1 || !videos[0].Playing || len(videos[0].Frames) < 2 {
-		t.Fatalf("gif shouldat least 2 frame: %+v", videos)
+	if _, vs := currentMediaCopy(); len(vs) != 1 || !vs[0].Playing || len(vs[0].Frames) < 2 {
+		t.Fatalf("gif shouldat least 2 frame: %+v", vs)
 	}
 	_, code = cmdVideo([]string{"stop", "1"})
 	if code != 0 {
@@ -539,7 +544,7 @@ func TestRealMedia(t *testing.T) {
 
 // A wall with an image/video should show I on the minimap (not #); nearbyWallCell should find a wall near the player
 func TestMinimapMediaMarkerAndAutoWall(t *testing.T) {
-	defer func() { wallImages = nil; videos = nil }()
+	defer resetMedia()
 	// manually build a small map
 	mw, mh := 12, 12
 	grid := make([]byte, mw*mh)
@@ -585,7 +590,9 @@ func TestMinimapMediaMarkerAndAutoWall(t *testing.T) {
 	}
 
 	// Place a video and a pattern near the top row above the player and verify the minimap shows I for both
+	mediaMu.Lock()
 	videos = append(videos, Video{X: 5, Y: 3, Frames: []WallImage{makeWallImage([]string{"V1"}, 5, 3), makeWallImage([]string{"V2"}, 5, 3)}, Playing: true})
+	mediaMu.Unlock()
 
 	ensureBuffers(60, 30)
 	rh, rw := 30/2, 60/2
@@ -599,7 +606,9 @@ func TestMinimapMediaMarkerAndAutoWall(t *testing.T) {
 	}
 
 	// paste a static pattern at (6,3); it should also show I
+	mediaMu.Lock()
 	wallImages = append(wallImages, makeWallImage([]string{"IMG"}, 6, 3))
+	mediaMu.Unlock()
 	drawMinimap(60, 30)
 	sx2 := rw/2 + int(6-px)
 	if rows[rh/2+int(3-py)][sx2] != 'I' {

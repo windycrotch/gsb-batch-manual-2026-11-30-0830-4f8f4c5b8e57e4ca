@@ -25,6 +25,7 @@ type worldTestSnapshot struct {
 	wallStyle       int
 	wallImages      []WallImage
 	videos          []Video
+	floorMedia      map[int]*floorMediaState
 	settings        Settings
 	stairLock       bool
 	requestedFloors int
@@ -37,7 +38,7 @@ func snapshotWorldTest() worldTestSnapshot {
 		floorCount: floorCount, defaultSize: defaultFloorSize,
 		coreTaken: coreTaken, gameWon: gameWon, worldMode: worldMode,
 		shards: shards, player: player, mazeSize: mazeSize,
-		wallStyle: wallStyle, wallImages: wallImages, videos: videos,
+		wallStyle: wallStyle, wallImages: wallImages, videos: videos, floorMedia: floorMedia,
 		settings: settings, stairLock: stairLock, requestedFloors: requestedFloors,
 	}
 }
@@ -48,7 +49,14 @@ func restoreWorldTest(s worldTestSnapshot) {
 	floorCount, defaultFloorSize = s.floorCount, s.defaultSize
 	coreTaken, gameWon, worldMode = s.coreTaken, s.gameWon, s.worldMode
 	shards, player, mazeSize = s.shards, s.player, s.mazeSize
-	wallStyle, wallImages, videos = s.wallStyle, s.wallImages, s.videos
+	wallStyle = s.wallStyle
+	mediaMu.Lock()
+	wallImages, videos = s.wallImages, s.videos
+	floorMedia = s.floorMedia
+	if floorMedia == nil {
+		floorMedia = map[int]*floorMediaState{}
+	}
+	mediaMu.Unlock()
 	settings, stairLock, requestedFloors = s.settings, s.stairLock, s.requestedFloors
 }
 

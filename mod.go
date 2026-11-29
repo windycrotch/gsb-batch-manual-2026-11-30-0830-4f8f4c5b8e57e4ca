@@ -522,6 +522,7 @@ type gameStateBackup struct {
 	wallStyle      int
 	wallImages     []WallImage
 	videos         []Video
+	floorMedia     map[int]*floorMediaState
 	modWallChars   []rune
 	modFloorChars  []rune
 	modCeilingChar rune
@@ -533,12 +534,16 @@ type gameStateBackup struct {
 var savedGameState *gameStateBackup
 
 func snapshotGameState() *gameStateBackup {
+	// Leaving the current world stops playback and releases every audio
+	// process; the backup therefore stores stopped, silent media only.
+	stopAllPlayback()
+	media := snapshotMediaStore()
 	return &gameStateBackup{
 		gameMap: gameMap, worldFloors: worldFloors, floorDoors: floorDoors, doors: doors,
 		currentFloor: currentFloor, floorCount: floorCount, defaultSize: defaultFloorSize,
 		coreTaken: coreTaken, gameWon: gameWon, worldMode: worldMode, mazeSize: mazeSize,
 		openMode: openMode, shards: shards, player: player, settings: settings,
-		wallStyle: wallStyle, wallImages: wallImages, videos: videos,
+		wallStyle: wallStyle, wallImages: media.images, videos: media.videos, floorMedia: media.floors,
 		modWallChars: append([]rune{}, modWallChars...), modFloorChars: append([]rune{}, modFloorChars...),
 		modCeilingChar: modCeilingChar, uiStyle: uiStyle, modUIStyle: modUIStyle,
 	}
@@ -549,7 +554,8 @@ func restoreGameState(b *gameStateBackup) {
 	currentFloor, floorCount, defaultFloorSize = b.currentFloor, b.floorCount, b.defaultSize
 	coreTaken, gameWon, worldMode, mazeSize, openMode = b.coreTaken, b.gameWon, b.worldMode, b.mazeSize, b.openMode
 	shards, player, settings = b.shards, b.player, b.settings
-	wallStyle, wallImages, videos = b.wallStyle, b.wallImages, b.videos
+	wallStyle = b.wallStyle
+	restoreMediaStore(mediaStoreSnapshot{images: b.wallImages, videos: b.videos, floors: b.floorMedia})
 	modWallChars, modFloorChars, modCeilingChar = b.modWallChars, b.modFloorChars, b.modCeilingChar
 	if len(eggPatterns) > 1 {
 		eggPatterns[1] = b.eggPattern

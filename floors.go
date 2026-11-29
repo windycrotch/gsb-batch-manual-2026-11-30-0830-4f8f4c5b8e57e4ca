@@ -50,6 +50,7 @@ func initWorld(size, floors int, seed int64) {
 	coreTaken = false
 	shards = [shardCount]bool{}
 	doors = nil
+	mediaResetAll()
 	currentFloor = 1
 	if size >= 1000000 {
 		gameMap.regenInfinite(seed)
@@ -173,7 +174,9 @@ func switchFloor(f int) bool {
 		worldFloors[f] = gameMap
 	}
 	doors = append([]Door{}, floorDoors[f]...)
+	prevFloor := currentFloor
 	currentFloor = f
+	mediaSwitchFloor(prevFloor, currentFloor)
 	ensureShards(f)
 	if gameMap.width > 0 && isBlocked(int(player.x), int(player.y)) {
 		player.x = float64(gameMap.startX) + 0.5
@@ -224,6 +227,7 @@ func cmdLevel(args []string) (string, int) {
 		}
 		worldFloors[f] = createFloor(f, size, 0)
 		floorDoors[f] = nil
+		mediaReplaceFloor(f, currentFloor, nil, nil)
 		if f > floorCount {
 			floorCount = f
 		}

@@ -102,7 +102,7 @@ Edit mode keys: `2/8/4/6` or arrows move the cursor, `0` empty, `1` wall, `Space
 
 ## Saves (RAMAP)
 
-`RAMAP v0x04` stores one finite floor: header, seed, size, floor, player state, doors, grid, claimed egg walls, explored fog, shards, FOV, wall style, minimap state, egg indices and ASCII media. `RAMAP v0x05` stores a multi-floor world; only explored floors are written, and each floor keeps its own size, grid, doors, stairs and core flag. `level save <floor> [name]` / `level load <name> [floor]` handle a single-floor v0x04 file while preserving player data. Older v1/v2 files still load; header validation rejects invalid saves.
+`RAMAP v0x04` stores one finite floor: header, seed, size, floor, player state, doors, grid, claimed egg walls, explored fog, shards, FOV, wall style, minimap state, egg indices and ASCII media. `RAMAP v0x05` stores a multi-floor world; only explored floors are written, and each floor keeps its own size, grid, doors, stairs, core flag and wall media. Wall images and videos are bound to the floor they were placed on: switching floors shows only that floor's media and stops its videos (releasing any audio player process), and returning restores the media with videos stopped and silent. Loading a save replaces the whole media set rather than appending to it; a corrupt or truncated media chunk fails the load atomically, leaving the current world and media unchanged. `level save <floor> [name]` / `level load <name> [floor]` handle a single-floor v0x04 file while preserving player data. Older v1/v2 files still load; header validation rejects invalid saves.
 
 The Saves menu lists `~/ *.rmap` files and supports copy to `.bak`, rename and delete. Infinite worlds cannot be saved as RAMAP yet; switch to a finite world first.
 

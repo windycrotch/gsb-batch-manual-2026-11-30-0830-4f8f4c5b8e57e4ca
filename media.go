@@ -10,10 +10,10 @@ import (
 	"math"
 	"math/rand"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -32,11 +32,221 @@ type Video struct {
 	Playing bool
 	Start   time.Time
 	FPS     int
-	Audio   *exec.Cmd
+	Audio   audioProcess
 }
 
-var wallImages []WallImage
-var videos []Video
+// floorMediaState is the media set belonging to one floor. The current
+// floor's set lives in the package-level wallImages/videos slices; sets for
+// the other visited floors are parked in floorMedia so that switching floors
+// can never leak media from the previous floor onto the new one.
+type floorMediaState struct {
+	Images []WallImage
+	Videos []Video
+}
+
+var (
+	// mediaMu guards wallImages, videos and floorMedia. The render loop reads
+	// the slices every frame while the command panel mutates them from another
+	// goroutine; every access goes through this lock (or through a helper that
+	// takes it) so readers never observe a half-updated slice.
+	mediaMu    sync.RWMutex
+	wallImages []WallImage
+	videos     []Video
+	floorMedia = map[int]*floorMediaState{}
+)
+
+// stopVideosLocked terminates the audio processes of vs and clears every
+// playback reference. Caller must hold mediaMu for writing.
+func stopVideosLocked(vs []Video) {
+	for i := range vs {
+		vs[i].Playing = false
+		if vs[i].Audio != nil {
+			audioKiller(vs[i].Audio)
+			vs[i].Audio = nil
+		}
+	}
+}
+
+// mediaResetAll discards every media set (current floor and parked floors)
+// and kills all audio processes. Used when a brand new world is created.
+func mediaResetAll() {
+	mediaMu.Lock()
+	defer mediaMu.Unlock()
+	stopVideosLocked(videos)
+	for _, st := range floorMedia {
+		if st != nil {
+			stopVideosLocked(st.Videos)
+		}
+	}
+	wallImages, videos = nil, nil
+	floorMedia = map[int]*floorMediaState{}
+}
+
+// mediaSwitchFloor parks the media of floor "from" and activates the media of
+// floor "to". Videos on the outgoing floor are stopped and their audio
+// processes terminated; when the player returns the media set is restored
+// (videos come back stopped, without any audio process).
+func mediaSwitchFloor(from, to int) {
+	if from == to {
+		return
+	}
+	mediaMu.Lock()
+	defer mediaMu.Unlock()
+	stopVideosLocked(videos)
+	if len(wallImages) > 0 || len(videos) > 0 {
+		floorMedia[from] = &floorMediaState{Images: wallImages, Videos: videos}
+	} else {
+		delete(floorMedia, from)
+	}
+	if st, ok := floorMedia[to]; ok && st != nil {
+		wallImages, videos = st.Images, st.Videos
+		delete(floorMedia, to)
+	} else {
+		wallImages, videos = nil, nil
+	}
+}
+
+// mediaReplaceAll swaps the complete media set (used by save loading, which
+// must replace rather than append). All previous playback is terminated.
+func mediaReplaceAll(imgs []WallImage, vids []Video) {
+	mediaMu.Lock()
+	defer mediaMu.Unlock()
+	stopVideosLocked(videos)
+	for _, st := range floorMedia {
+		if st != nil {
+			stopVideosLocked(st.Videos)
+		}
+	}
+	floorMedia = map[int]*floorMediaState{}
+	wallImages, videos = imgs, vids
+}
+
+// mediaReplaceWorld installs a full world's media: the current floor becomes
+// live and every other floor is parked.
+func mediaReplaceWorld(current int, perFloor map[int]*floorMediaState) {
+	mediaMu.Lock()
+	defer mediaMu.Unlock()
+	stopVideosLocked(videos)
+	for _, st := range floorMedia {
+		if st != nil {
+			stopVideosLocked(st.Videos)
+		}
+	}
+	floorMedia = map[int]*floorMediaState{}
+	wallImages, videos = nil, nil
+	for f, st := range perFloor {
+		if st == nil {
+			continue
+		}
+		if f == current {
+			wallImages, videos = st.Images, st.Videos
+			continue
+		}
+		floorMedia[f] = st
+	}
+}
+
+// mediaReplaceFloor replaces the media set of a single floor.
+func mediaReplaceFloor(f, current int, imgs []WallImage, vids []Video) {
+	mediaMu.Lock()
+	defer mediaMu.Unlock()
+	if f == current {
+		stopVideosLocked(videos)
+		delete(floorMedia, f)
+		wallImages, videos = imgs, vids
+		return
+	}
+	if st, ok := floorMedia[f]; ok && st != nil {
+		stopVideosLocked(st.Videos)
+	}
+	floorMedia[f] = &floorMediaState{Images: imgs, Videos: vids}
+}
+
+// currentMediaCopy returns copies of the live current-floor media slices.
+func currentMediaCopy() ([]WallImage, []Video) {
+	mediaMu.RLock()
+	defer mediaMu.RUnlock()
+	return append([]WallImage(nil), wallImages...), append([]Video(nil), videos...)
+}
+
+// mediaForFloor returns a copy of the media set belonging to floor f.
+func mediaForFloor(f, current int) ([]WallImage, []Video) {
+	mediaMu.RLock()
+	defer mediaMu.RUnlock()
+	if f == current {
+		return append([]WallImage(nil), wallImages...), append([]Video(nil), videos...)
+	}
+	if st, ok := floorMedia[f]; ok && st != nil {
+		return append([]WallImage(nil), st.Images...), append([]Video(nil), st.Videos...)
+	}
+	return nil, nil
+}
+
+// stopAllPlayback stops every video in the live set and in parked floors,
+// terminating all audio processes without dropping the media itself.
+func stopAllPlayback() {
+	mediaMu.Lock()
+	defer mediaMu.Unlock()
+	stopVideosLocked(videos)
+	for _, st := range floorMedia {
+		if st != nil {
+			stopVideosLocked(st.Videos)
+		}
+	}
+}
+
+// mediaShutdown is the exit path: stop every playback, terminate every audio
+// process and drop all references.
+func mediaShutdown() {
+	mediaResetAll()
+}
+
+// mediaStoreSnapshot is a complete, detached copy of the media store: the live
+// current-floor slices plus every parked floor set.
+type mediaStoreSnapshot struct {
+	images []WallImage
+	videos []Video
+	floors map[int]*floorMediaState
+}
+
+func snapshotMediaStore() mediaStoreSnapshot {
+	mediaMu.RLock()
+	defer mediaMu.RUnlock()
+	s := mediaStoreSnapshot{
+		images: append([]WallImage(nil), wallImages...),
+		videos: append([]Video(nil), videos...),
+		floors: make(map[int]*floorMediaState, len(floorMedia)),
+	}
+	for f, st := range floorMedia {
+		if st == nil {
+			s.floors[f] = nil
+			continue
+		}
+		s.floors[f] = &floorMediaState{
+			Images: append([]WallImage(nil), st.Images...),
+			Videos: append([]Video(nil), st.Videos...),
+		}
+	}
+	return s
+}
+
+// restoreMediaStore reinstalls a snapshot, terminating whatever playback is
+// currently live or parked.
+func restoreMediaStore(s mediaStoreSnapshot) {
+	mediaMu.Lock()
+	defer mediaMu.Unlock()
+	stopVideosLocked(videos)
+	for _, st := range floorMedia {
+		if st != nil {
+			stopVideosLocked(st.Videos)
+		}
+	}
+	wallImages, videos = s.images, s.videos
+	floorMedia = s.floors
+	if floorMedia == nil {
+		floorMedia = map[int]*floorMediaState{}
+	}
+}
 
 func sanitizeArtPath(path string) (string, error) {
 	home := os.Getenv("HOME")
@@ -251,6 +461,8 @@ func makeWallImage(lines []string, x, y int) WallImage {
 }
 
 func imgLinkAt(x, y int) (int, int, *WallImage) {
+	mediaMu.RLock()
+	defer mediaMu.RUnlock()
 	for i := range videos {
 		v := &videos[i]
 		if v.X != x || v.Y != y || !v.Playing || len(v.Frames) == 0 {
@@ -260,13 +472,15 @@ func imgLinkAt(x, y int) (int, int, *WallImage) {
 		if v.Speed > 0 {
 			idx = int(time.Since(v.Start)/v.Speed) % len(v.Frames)
 		}
+		// Return a copy so the render loop never aliases a slice that a
+		// concurrent command may reallocate or shift under it.
 		f := v.Frames[idx]
 		return 1, i, &f
 	}
 	for i := range wallImages {
-		im := &wallImages[i]
-		if im.X == x && im.Y == y {
-			return 0, i, im
+		if wallImages[i].X == x && wallImages[i].Y == y {
+			im := wallImages[i]
+			return 0, i, &im
 		}
 	}
 	return -1, -1, nil
@@ -401,11 +615,26 @@ func genEggPatternOnce(rng *rand.Rand) [8][8]rune {
 		pred = func(dx, dy float64) bool { return absF(dx-dy) <= 1.1 || absF(dx+dy) <= 1.1 }
 	}
 
-	eggDebug = fmt.Sprintf("fam=%d k=%.2f k2=%.2f t=%d glyph=%q", fam, k, k2, t, glyph)
+	setEggDebug(fmt.Sprintf("fam=%d k=%.2f k2=%.2f t=%d glyph=%q", fam, k, k2, t, glyph))
 	return genFromPred(pred, glyph)
 }
 
-var eggDebug string
+var (
+	eggDebugMu sync.Mutex
+	eggDebug   string
+)
+
+func setEggDebug(s string) {
+	eggDebugMu.Lock()
+	eggDebug = s
+	eggDebugMu.Unlock()
+}
+
+func getEggDebug() string {
+	eggDebugMu.Lock()
+	defer eggDebugMu.Unlock()
+	return eggDebug
+}
 
 func absF(v float64) float64 {
 	if v < 0 {
@@ -519,16 +748,20 @@ func cmdImg(args []string) (string, int) {
 		}
 		im := makeWallImage(lines, x, y)
 		im.Colors = colors
+		mediaMu.Lock()
 		wallImages = append(wallImages, im)
-		return fmt.Sprintf("Image #%d placed on wall (%d,%d) (%s), size %dx%d", len(wallImages), x, y, note, im.W, im.H), 0
+		n := len(wallImages)
+		mediaMu.Unlock()
+		return fmt.Sprintf("Image #%d placed on wall (%d,%d) (%s), size %dx%d", n, x, y, note, im.W, im.H), 0
 	case "list":
 		var out []string
 		if s := homeMediaList("img"); s != "" {
 			out = append(out, s)
 		}
-		if len(wallImages) > 0 {
+		imgs, _ := currentMediaCopy()
+		if len(imgs) > 0 {
 			out = append(out, "", "Images placed on walls:")
-			for i, im := range wallImages {
+			for i, im := range imgs {
 				out = append(out, fmt.Sprintf("#%d image (%d,%d) %dx%d", i+1, im.X, im.Y, im.W, im.H))
 			}
 		}
@@ -538,15 +771,25 @@ func cmdImg(args []string) (string, int) {
 		return strings.Join(out, "\n"), 0
 	case "remove":
 		if len(args) < 2 {
-			return fmt.Sprintf("Usage: img remove <id|all> (currently %d)", len(wallImages)), 1
+			mediaMu.RLock()
+			n := len(wallImages)
+			mediaMu.RUnlock()
+			return fmt.Sprintf("Usage: img remove <id|all> (currently %d)", n), 1
 		}
 		if args[1] == "all" {
+			mediaMu.Lock()
 			n := len(wallImages)
 			wallImages = nil
+			mediaMu.Unlock()
 			return fmt.Sprintf("Removed all %d images", n), 0
 		}
 		id, err := strconv.Atoi(args[1])
+		mediaMu.Lock()
+		defer mediaMu.Unlock()
 		if err != nil || id < 1 || id > len(wallImages) {
+			if len(wallImages) == 0 {
+				return "No wall images to remove", 1
+			}
 			return fmt.Sprintf("Invalid id (1-%d)", len(wallImages)), 1
 		}
 		wallImages = append(wallImages[:id-1], wallImages[id:]...)
@@ -575,10 +818,10 @@ func cmdVideo(args []string) (string, int) {
 		var srate time.Duration = 150 * time.Millisecond
 		src := ""
 		fps := 0
-		var audio *exec.Cmd
+		var audio audioProcess
 		switch {
 		case ext == ".mp4":
-			f, f0, hasAudio0, err := mp4ToFrames(avPath(path))
+			f, f0, hasAudio0, err := decodeVideoFrames(avPath(path))
 			if err != nil {
 				return "mp4 failed: " + err.Error() + " (mp4 needs ffmpeg; .gif/.png or text frames also work)", 1
 			}
@@ -587,7 +830,7 @@ func cmdVideo(args []string) (string, int) {
 			srate = time.Second / time.Duration(fps)
 			src = fmt.Sprintf("mp4 to color ASCII %dfps %d frames", fps, len(frames))
 			if hasAudio0 {
-				a, player := startAudio(avPath(path))
+				a, player := audioStarter(avPath(path))
 				audio = a
 				if player != "" {
 					src += fmt.Sprintf(" + audio (%s)", player)
@@ -625,9 +868,14 @@ func cmdVideo(args []string) (string, int) {
 			src = "ASCII text frames"
 		}
 		v := Video{X: x, Y: y, Frames: frames, Speed: srate, Playing: true, Start: time.Now(), FPS: fps, Audio: audio}
+		mediaMu.Lock()
 		videos = append(videos, v)
-		return fmt.Sprintf("Video #%d playing on wall (%d,%d) (%s, %s; use video stop)", len(videos), x, y, src, srate.Round(time.Millisecond)), 0
+		n := len(videos)
+		mediaMu.Unlock()
+		return fmt.Sprintf("Video #%d playing on wall (%d,%d) (%s, %s; use video stop)", n, x, y, src, srate.Round(time.Millisecond)), 0
 	case "stop":
+		mediaMu.Lock()
+		defer mediaMu.Unlock()
 		if len(args) < 2 {
 			n := 0
 			for i := range videos {
@@ -635,8 +883,10 @@ func cmdVideo(args []string) (string, int) {
 					n++
 				}
 				videos[i].Playing = false
-				stopAudio(videos[i].Audio)
-				videos[i].Audio = nil
+				if videos[i].Audio != nil {
+					audioKiller(videos[i].Audio)
+					videos[i].Audio = nil
+				}
 			}
 			if n == 0 {
 				return "No videos playing", 0
@@ -645,11 +895,20 @@ func cmdVideo(args []string) (string, int) {
 		}
 		id, err := strconv.Atoi(args[1])
 		if err != nil || id < 1 || id > len(videos) {
+			if len(videos) == 0 {
+				return "No videos to stop", 1
+			}
 			return fmt.Sprintf("Invalid id (1-%d)", len(videos)), 1
 		}
+		wasPlaying := videos[id-1].Playing || videos[id-1].Audio != nil
 		videos[id-1].Playing = false
-		stopAudio(videos[id-1].Audio)
-		videos[id-1].Audio = nil
+		if videos[id-1].Audio != nil {
+			audioKiller(videos[id-1].Audio)
+			videos[id-1].Audio = nil
+		}
+		if !wasPlaying {
+			return fmt.Sprintf("Video #%d is already stopped", id), 0
+		}
 		return fmt.Sprintf("Stopped video #%d (including audio)", id), 0
 	case "list":
 		var out []string
@@ -657,9 +916,10 @@ func cmdVideo(args []string) (string, int) {
 			out = append(out, s)
 			out = append(out, "(.gif/.mp4/.jpg/.png can be played; mp4 needs ffmpeg)")
 		}
-		if len(videos) > 0 {
+		_, vs := currentMediaCopy()
+		if len(vs) > 0 {
 			out = append(out, "", "Videos placed on walls:")
-			for i, v := range videos {
+			for i, v := range vs {
 				st := "stopped"
 				if v.Playing {
 					st = "playing"
@@ -681,21 +941,27 @@ func cmdVideo(args []string) (string, int) {
 		return strings.Join(out, "\n"), 0
 	case "remove":
 		if len(args) < 2 {
-			return fmt.Sprintf("Usage: video remove <id|all> (currently %d)", len(videos)), 1
+			mediaMu.RLock()
+			n := len(videos)
+			mediaMu.RUnlock()
+			return fmt.Sprintf("Usage: video remove <id|all> (currently %d)", n), 1
 		}
+		mediaMu.Lock()
+		defer mediaMu.Unlock()
 		if args[1] == "all" {
 			n := len(videos)
-			for i := range videos {
-				stopAudio(videos[i].Audio)
-			}
+			stopVideosLocked(videos)
 			videos = nil
 			return fmt.Sprintf("Removed all %d videos (including audio)", n), 0
 		}
 		id, err := strconv.Atoi(args[1])
 		if err != nil || id < 1 || id > len(videos) {
+			if len(videos) == 0 {
+				return "No videos to remove", 1
+			}
 			return fmt.Sprintf("Invalid id (1-%d)", len(videos)), 1
 		}
-		stopAudio(videos[id-1].Audio)
+		stopVideosLocked(videos[id-1 : id])
 		videos = append(videos[:id-1], videos[id:]...)
 		return fmt.Sprintf("Removed video #%d", id), 0
 	}

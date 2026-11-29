@@ -63,6 +63,7 @@ func main() {
 	signal.Notify(sig, os.Interrupt)
 	go func() {
 		<-sig
+		mediaShutdown()
 		restoreTermios()
 		fmt.Println("\r\nExited with Ctrl-C")
 		os.Exit(0)
@@ -113,11 +114,7 @@ func main() {
 
 	go player.move()
 
-	defer func() {
-		for _, v := range videos {
-			stopAudio(v.Audio)
-		}
-	}()
+	defer mediaShutdown()
 
 	fmt.Printf("\x1b[?1049h\x1b[2J\x1b[?25l")
 	defer fmt.Printf("\x1b[?25h\x1b[?1049l")

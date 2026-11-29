@@ -13,11 +13,12 @@ func TestRAMAPV4RoundTrip(t *testing.T) {
 
 	oldMap, oldFloor, oldShards := gameMap, currentFloor, shards
 	oldFOV, oldMini, oldStyle := settings.FOV, settings.showMinimap, wallStyle
-	oldImages := wallImages
+	oldImagesNow, _ := currentMediaCopy()
+	oldImages := append([]WallImage(nil), oldImagesNow...)
 	defer func() {
 		gameMap, currentFloor, shards = oldMap, oldFloor, oldShards
 		settings.FOV, settings.showMinimap, wallStyle = oldFOV, oldMini, oldStyle
-		wallImages = oldImages
+		mediaReplaceAll(oldImages, nil)
 	}()
 
 	gameMap.regenSeed(51, 61)
@@ -33,7 +34,7 @@ func TestRAMAPV4RoundTrip(t *testing.T) {
 	wallStyle = 1 % len(wallPalettes)
 	gameMap.explored[10] = 1
 	gameMap.eggClaimed[11] = 1
-	wallImages = []WallImage{{X: 2, Y: 3, W: 2, H: 1, Lines: []string{"AB"}, Runes: [][]rune{{'A', 'B'}}}}
+	mediaReplaceAll([]WallImage{{X: 2, Y: 3, W: 2, H: 1, Lines: []string{"AB"}, Runes: [][]rune{{'A', 'B'}}}}, nil)
 
 	if out, code := cmdSave([]string{"v4test"}); code != 0 {
 		t.Fatalf("save failed: %s", out)
@@ -51,7 +52,7 @@ func TestRAMAPV4RoundTrip(t *testing.T) {
 	shards = [shardCount]bool{}
 	settings.FOV = 1.0
 	settings.showMinimap = false
-	wallImages = nil
+	mediaReplaceAll(nil, nil)
 	if out, code := cmdLoad([]string{"v4test"}); code != 0 {
 		t.Fatalf("load failed: %s", out)
 	}
@@ -67,8 +68,9 @@ func TestRAMAPV4RoundTrip(t *testing.T) {
 	if gameMap.explored[10] != 1 || gameMap.eggClaimed[11] != 1 {
 		t.Fatal("explored/claimed not restored")
 	}
-	if len(wallImages) != 1 || strings.Join(wallImages[0].Lines, "") != "AB" {
-		t.Fatalf("media not restored: %+v", wallImages)
+	imgs, _ := currentMediaCopy()
+	if len(imgs) != 1 || strings.Join(imgs[0].Lines, "") != "AB" {
+		t.Fatalf("media not restored: %+v", imgs)
 	}
 }
 

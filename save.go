@@ -65,12 +65,20 @@ func linesToRunes(lines []string) [][]rune {
 	return out
 }
 
-func snapshotMedia() []byte {
+// snapshotMediaForFloor encodes the media set belonging to floor f. The live
+// (current) floor's set is read from the globals; any other floor's set is read
+// from the parked floorMedia maps.
+func snapshotMediaForFloor(f, liveFloor int) ([]byte, error) {
+	imgs, vids := mediaForFloor(f, liveFloor)
+	return encodeMediaState(imgs, vids)
+}
+
+func encodeMediaState(imgs []WallImage, vids []Video) ([]byte, error) {
 	snap := savedMedia{}
-	for _, im := range wallImages {
+	for _, im := range imgs {
 		snap.Images = append(snap.Images, savedImage{X: im.X, Y: im.Y, W: im.W, H: im.H, Lines: im.Lines, Colors: im.Colors})
 	}
-	for _, v := range videos {
+	for _, v := range vids {
 		sv := savedVideo{X: v.X, Y: v.Y, SpeedMS: v.Speed.Milliseconds(), FPS: v.FPS}
 		for _, f := range v.Frames {
 			sv.Frames = append(sv.Frames, savedImage{X: f.X, Y: f.Y, W: f.W, H: f.H, Lines: f.Lines, Colors: f.Colors})
@@ -79,28 +87,66 @@ func snapshotMedia() []byte {
 	}
 	var b bytes.Buffer
 	if err := gob.NewEncoder(&b).Encode(snap); err != nil {
-		return nil
+		return nil, err
 	}
-	return b.Bytes()
+	return b.Bytes(), nil
 }
 
-func restoreMedia(data []byte) {
+// decodeMediaState strictly decodes a media blob. Any structural problem is an
+// error: callers must not silently fall back to partial media.
+func decodeMediaState(data []byte) (*floorMediaState, error) {
 	var snap savedMedia
 	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&snap); err != nil {
-		return
+		return nil, fmt.Errorf("media data is corrupt: %v", err)
 	}
-	wallImages = nil
-	videos = nil
-	for _, im := range snap.Images {
-		wallImages = append(wallImages, WallImage{X: im.X, Y: im.Y, W: im.W, H: im.H, Lines: im.Lines, Runes: linesToRunes(im.Lines), Colors: im.Colors})
-	}
-	for _, sv := range snap.Videos {
-		v := Video{X: sv.X, Y: sv.Y, Speed: time.Duration(sv.SpeedMS) * time.Millisecond, FPS: sv.FPS, Start: time.Now()}
-		for _, f := range sv.Frames {
-			v.Frames = append(v.Frames, WallImage{X: f.X, Y: f.Y, W: f.W, H: f.H, Lines: f.Lines, Runes: linesToRunes(f.Lines), Colors: f.Colors})
+	st := &floorMediaState{}
+	for i, im := range snap.Images {
+		wi, err := mediaImageFromSaved(im)
+		if err != nil {
+			return nil, fmt.Errorf("wall image #%d: %v", i+1, err)
 		}
-		videos = append(videos, v)
+		st.Images = append(st.Images, wi)
 	}
+	for i, sv := range snap.Videos {
+		if len(sv.Frames) == 0 {
+			return nil, fmt.Errorf("video #%d has no frames", i+1)
+		}
+		if sv.SpeedMS < 0 {
+			return nil, fmt.Errorf("video #%d has negative speed", i+1)
+		}
+		// Restored videos are stopped and hold no audio process.
+		v := Video{X: sv.X, Y: sv.Y, Speed: time.Duration(sv.SpeedMS) * time.Millisecond, FPS: sv.FPS}
+		for j, f := range sv.Frames {
+			wi, err := mediaImageFromSaved(f)
+			if err != nil {
+				return nil, fmt.Errorf("video #%d frame #%d: %v", i+1, j+1, err)
+			}
+			v.Frames = append(v.Frames, wi)
+		}
+		st.Videos = append(st.Videos, v)
+	}
+	return st, nil
+}
+
+func mediaImageFromSaved(im savedImage) (WallImage, error) {
+	if im.W < 0 || im.H < 0 {
+		return WallImage{}, fmt.Errorf("negative size %dx%d", im.W, im.H)
+	}
+	if im.H != len(im.Lines) {
+		return WallImage{}, fmt.Errorf("height %d does not match %d lines", im.H, len(im.Lines))
+	}
+	if im.H > 0 && len(im.Colors) != 0 && len(im.Colors) != im.H {
+		return WallImage{}, fmt.Errorf("colour rows %d do not match height %d", len(im.Colors), im.H)
+	}
+	for r, line := range im.Lines {
+		if len(line) > im.W && im.W > 0 {
+			return WallImage{}, fmt.Errorf("line %d is wider than declared width %d", r, im.W)
+		}
+		if len(im.Colors) == im.H && len(im.Colors[r]) != im.W && im.W > 0 {
+			return WallImage{}, fmt.Errorf("colour row %d width does not match %d", r, im.W)
+		}
+	}
+	return WallImage{X: im.X, Y: im.Y, W: im.W, H: im.H, Lines: im.Lines, Runes: linesToRunes(im.Lines), Colors: im.Colors}, nil
 }
 
 func saveHeaderSize(doorCount int) int {
@@ -149,6 +195,14 @@ func cmdSave(args []string) (string, int) {
 }
 
 func writeRAMAPV4(p string) (string, int) {
+	return writeRAMAPV4WithMedia(p, currentFloor, currentFloor)
+}
+
+// writeRAMAPV4WithMedia writes a single-floor RAMAP v4 save. The media chunk
+// carries the media set belonging to floor mediaFloor; liveFloor identifies
+// which floor currently owns the globals (it may differ during a "level save"
+// of another floor).
+func writeRAMAPV4WithMedia(p string, mediaFloor, liveFloor int) (string, int) {
 	grid := append([]byte{}, gameMap.grid...)
 	hs := saveHeaderSize(len(doors))
 	buf := make([]byte, hs+len(grid))
@@ -204,7 +258,9 @@ func writeRAMAPV4(p string) (string, int) {
 		}
 		buf = appendChunk(buf, chunkEggIndices, eggs)
 	}
-	if media := snapshotMedia(); len(media) > 0 {
+	if media, err := snapshotMediaForFloor(mediaFloor, liveFloor); err != nil {
+		return "Save failed: " + err.Error(), 1
+	} else if len(media) > 0 {
 		buf = appendChunk(buf, chunkMedia, media)
 	}
 	if err := os.WriteFile(p, buf, 0644); err != nil {
@@ -310,8 +366,11 @@ func loadSaveFromPath(p string) (string, int) {
 	want := m.width * m.height
 	var loadedDoors []Door
 	var loadedFloor = 1
-	shards = [shardCount]bool{}
-	wallImages, videos = nil, nil
+	loadedShards := [shardCount]bool{}
+	var loadedMedia *floorMediaState
+	loadedFOV := settings.FOV
+	loadedMinimap := settings.showMinimap
+	loadedStyle := wallStyle
 	switch ver {
 	case rmapVersion, 0x02:
 		doorCount := int(binary.LittleEndian.Uint32(data[66:70]))
@@ -347,7 +406,7 @@ func loadSaveFromPath(p string) (string, int) {
 				n := int(binary.LittleEndian.Uint32(data[off+1 : off+5]))
 				off += 5
 				if n < 0 || off+n > len(data) {
-					break
+					return fmt.Sprintf("%s has a truncated chunk; refused to load", filepath.Base(p)), 1
 				}
 				payload := data[off : off+n]
 				off += n
@@ -362,24 +421,24 @@ func loadSaveFromPath(p string) (string, int) {
 					}
 				case chunkShards:
 					for i, b := range payload {
-						if i < len(shards) {
-							shards[i] = b != 0
+						if i < len(loadedShards) {
+							loadedShards[i] = b != 0
 						}
 					}
 				case chunkFOV:
 					if len(payload) >= 8 {
-						settings.FOV = readFloat64(payload, 0)
+						loadedFOV = readFloat64(payload, 0)
 					}
 				case chunkWallStyle:
 					if len(payload) >= 4 {
 						style := int(binary.LittleEndian.Uint32(payload))
 						if style >= 0 && style < len(wallPalettes) {
-							wallStyle = style
+							loadedStyle = style
 						}
 					}
 				case chunkMinimap:
 					if len(payload) > 0 {
-						settings.showMinimap = payload[0] != 0
+						loadedMinimap = payload[0] != 0
 					}
 				case chunkEggIndices:
 					if len(payload) == 4*want {
@@ -389,7 +448,11 @@ func loadSaveFromPath(p string) (string, int) {
 						}
 					}
 				case chunkMedia:
-					restoreMedia(payload)
+					st, err := decodeMediaState(payload)
+					if err != nil {
+						return fmt.Sprintf("%s has corrupt media data; refused to load", filepath.Base(p)), 1
+					}
+					loadedMedia = st
 				}
 			}
 		}
@@ -418,11 +481,22 @@ func loadSaveFromPath(p string) (string, int) {
 		m.eggClaimed = make([]byte, len(m.grid))
 	}
 	m.startX, m.startY = int(player.x), int(player.y)
+
+	// Commit. Everything above validated; nothing is mutated until here, so a
+	// corrupt save leaves the current world, shards and media untouched.
+	shards = loadedShards
+	settings.FOV, settings.showMinimap = loadedFOV, loadedMinimap
+	wallStyle = loadedStyle
 	gameMap = *m
 	worldMode = false
 	doors = loadedDoors
 	currentFloor = loadedFloor
 	openMode = false
+	if loadedMedia != nil {
+		mediaReplaceAll(loadedMedia.Images, loadedMedia.Videos)
+	} else {
+		mediaReplaceAll(nil, nil)
+	}
 	fmtStr := "Loaded %s (%dx%d floor%d, seed %d)"
 	if m.width == 200 {
 		fmtStr = "Loaded %s (flat %dx%d)"

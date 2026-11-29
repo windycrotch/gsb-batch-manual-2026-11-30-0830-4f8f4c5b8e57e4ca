@@ -46,7 +46,8 @@ type worldSaveData struct {
 	Player       savedPlayerState
 	Settings     savedSettingsState
 	WallStyle    int
-	Media        []byte
+	Media        []byte         // current-floor media (legacy field, still written)
+	FloorMedia   map[int][]byte // per-floor media sets
 }
 
 func encodeFloor(m Map) floorSaveData {
@@ -107,7 +108,7 @@ func writeWorldSave(p string) (string, int) {
 		Player:       savedPlayerState{X: player.x, Y: player.y, Angle: player.angle, Pitch: player.pitch, CamHeight: player.camHeight},
 		Settings:     savedSettingsState{FOV: settings.FOV, ShowMinimap: settings.showMinimap},
 		WallStyle:    wallStyle,
-		Media:        snapshotMedia(),
+		FloorMedia:   make(map[int][]byte),
 	}
 	for f, m := range worldFloors {
 		if m.infinite {
@@ -115,6 +116,16 @@ func writeWorldSave(p string) (string, int) {
 		}
 		data.Floors[f] = encodeFloor(m)
 		data.Doors[f] = append([]Door{}, floorDoors[f]...)
+		blob, err := snapshotMediaForFloor(f, currentFloor)
+		if err != nil {
+			return "Save failed: " + err.Error(), 1
+		}
+		if len(blob) > 0 {
+			data.FloorMedia[f] = blob
+			if f == currentFloor {
+				data.Media = blob
+			}
+		}
 	}
 	var body bytes.Buffer
 	if err := gob.NewEncoder(&body).Encode(data); err != nil {
@@ -139,32 +150,65 @@ func loadWorldSave(data []byte) (string, int) {
 	if err := gob.NewDecoder(bytes.NewReader(data[22:])).Decode(&ws); err != nil {
 		return "Cannot decode RAMAP world save: " + err.Error(), 1
 	}
-	worldFloors = floorSaveDataToMap(ws.Floors)
-	worldMode = true
-	floorDoors = make(map[int][]Door, len(ws.Doors))
+	// Validate and decode everything before mutating any global state so a
+	// corrupt save leaves the current world and its media untouched.
+	loadedFloors := floorSaveDataToMap(ws.Floors)
+	loadedDoorsMap := make(map[int][]Door, len(ws.Doors))
 	for f, ds := range ws.Doors {
-		floorDoors[f] = append([]Door{}, ds...)
+		loadedDoorsMap[f] = append([]Door{}, ds...)
 	}
-	floorCount = ws.FloorCount
-	if floorCount < 1 {
-		floorCount = 1
+	loadedFloorCount := ws.FloorCount
+	if loadedFloorCount < 1 {
+		loadedFloorCount = 1
 	}
-	defaultFloorSize = ws.DefaultSize
-	if defaultFloorSize < 7 {
-		defaultFloorSize = 200
+	loadedDefaultSize := ws.DefaultSize
+	if loadedDefaultSize < 7 {
+		loadedDefaultSize = 200
 	}
+	loadedCurrent := ws.CurrentFloor
+	if loadedCurrent < 1 {
+		loadedCurrent = 1
+	}
+	loadedStyle := ws.WallStyle
+	if loadedStyle < 0 || loadedStyle >= len(wallPalettes) {
+		loadedStyle = 0
+	}
+	if _, ok := loadedFloors[loadedCurrent]; !ok {
+		return "World save has no active floor", 1
+	}
+
+	// Media: decode the per-floor sets. Fall back to the single legacy Media
+	// blob (current floor only) when FloorMedia is absent.
+	perFloor := make(map[int]*floorMediaState, len(ws.FloorMedia))
+	for f, blob := range ws.FloorMedia {
+		if len(blob) == 0 {
+			continue
+		}
+		st, err := decodeMediaState(blob)
+		if err != nil {
+			return fmt.Sprintf("World save has corrupt media data on floor %d; refused to load", f), 1
+		}
+		perFloor[f] = st
+	}
+	if len(perFloor) == 0 && len(ws.Media) > 0 {
+		st, err := decodeMediaState(ws.Media)
+		if err != nil {
+			return "World save has corrupt media data; refused to load", 1
+		}
+		perFloor[loadedCurrent] = st
+	}
+
+	worldFloors = loadedFloors
+	worldMode = true
+	floorDoors = loadedDoorsMap
+	floorCount = loadedFloorCount
+	defaultFloorSize = loadedDefaultSize
 	coreTaken = ws.CoreTaken
-	currentFloor = ws.CurrentFloor
-	if currentFloor < 1 {
-		currentFloor = 1
-	}
+	currentFloor = loadedCurrent
 	player.x, player.y = ws.Player.X, ws.Player.Y
 	player.angle, player.pitch, player.camHeight = ws.Player.Angle, ws.Player.Pitch, ws.Player.CamHeight
 	settings.FOV, settings.showMinimap = ws.Settings.FOV, ws.Settings.ShowMinimap
-	wallStyle = ws.WallStyle
-	if wallStyle < 0 || wallStyle >= len(wallPalettes) {
-		wallStyle = 0
-	}
+	wallStyle = loadedStyle
 	for i := range shards {
 		if i < len(ws.Shards) {
 			shards[i] = ws.Shards[i]
@@ -172,16 +216,8 @@ func loadWorldSave(data []byte) (string, int) {
 			shards[i] = false
 		}
 	}
-	if len(ws.Media) > 0 {
-		restoreMedia(ws.Media)
-	} else {
-		wallImages, videos = nil, nil
-	}
-	m, ok := worldFloors[currentFloor]
-	if !ok {
-		return "World save has no active floor", 1
-	}
-	gameMap = m
+	mediaReplaceWorld(currentFloor, perFloor)
+	gameMap = worldFloors[currentFloor]
 	doors = append([]Door{}, floorDoors[currentFloor]...)
 	openMode = false
 	return fmt.Sprintf("Loaded world (%d visited floors, floor %d)", len(worldFloors), currentFloor), 0
@@ -211,7 +247,7 @@ func saveSingleFloor(f int, name string) (string, int) {
 	oldMap, oldFloor, oldDoors := gameMap, currentFloor, doors
 	defer func() { gameMap, currentFloor, doors = oldMap, oldFloor, oldDoors }()
 	gameMap, currentFloor, doors = m, f, floorDoors[f]
-	out, code := writeRAMAPV4(p)
+	out, code := writeRAMAPV4WithMedia(p, f, oldFloor)
 	if code == 0 {
 		return fmt.Sprintf("Saved floor %d to %s", f, filepath.Base(p)), 0
 	}
@@ -227,20 +263,28 @@ func loadSingleFloor(name string, f int) (string, int) {
 		return err.Error(), 1
 	}
 	oldMap, oldFloor, oldDoors := gameMap, currentFloor, doors
+	oldWorldMode := worldMode
 	oldPlayer, oldSettings, oldShards := player, settings, shards
-	oldStyle, oldImages, oldVideos := wallStyle, wallImages, videos
-	oldOpen, oldCore := openMode, coreTaken
+	oldStyle, oldOpen, oldCore := wallStyle, openMode, coreTaken
+	oldMedia := snapshotMediaStore()
 	out, code := loadSaveFromPath(p)
 	if code != 0 {
 		return out, code
 	}
 	m, ds := gameMap, append([]Door{}, doors...)
-	gameMap, currentFloor, doors = oldMap, oldFloor, oldDoors
+	imgs, vids := currentMediaCopy()
+	gameMap, currentFloor, doors, worldMode = oldMap, oldFloor, oldDoors, oldWorldMode
 	player, settings, shards = oldPlayer, oldSettings, oldShards
-	wallStyle, wallImages, videos = oldStyle, oldImages, oldVideos
-	openMode, coreTaken = oldOpen, oldCore
+	wallStyle, openMode, coreTaken = oldStyle, oldOpen, oldCore
+	// loadSaveFromPath stopped playback and released audio processes; keep the
+	// captured media consistent with that (stopped, silent) before restoring.
+	stopVideosLocked(vids)
+	// loadSaveFromPath replaced the whole media store with the single floor's
+	// media; put the original store back, then bind the loaded media to f.
+	restoreMediaStore(oldMedia)
 	worldFloors[f] = m
 	floorDoors[f] = ds
+	mediaReplaceFloor(f, oldFloor, imgs, vids)
 	if f == currentFloor {
 		gameMap = m
 		doors = append([]Door{}, ds...)

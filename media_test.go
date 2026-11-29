@@ -3,21 +3,23 @@ package main
 import "testing"
 
 func resetMedia() {
-	wallImages = nil
-	videos = nil
+	mediaResetAll()
 }
 
 func TestImgIDsMatchRemove(t *testing.T) {
 	resetMedia()
 	t.Cleanup(resetMedia)
+	mediaMu.Lock()
 	wallImages = append(wallImages, makeWallImage([]string{"a"}, 1, 1))
 	wallImages = append(wallImages, makeWallImage([]string{"b"}, 2, 2))
+	mediaMu.Unlock()
 	out, code := cmdImg([]string{"remove", "1"})
 	if code != 0 {
 		t.Fatalf("remove code=%d out=%q", code, out)
 	}
-	if len(wallImages) != 1 || wallImages[0].X != 2 {
-		t.Fatalf("remove wrong element: %+v", wallImages)
+	imgs, _ := currentMediaCopy()
+	if len(imgs) != 1 || imgs[0].X != 2 {
+		t.Fatalf("remove wrong element: %+v", imgs)
 	}
 }
 
@@ -33,22 +35,28 @@ func TestImgRemoveNoArgDoesNotPanic(t *testing.T) {
 func TestImgRemoveAll(t *testing.T) {
 	resetMedia()
 	t.Cleanup(resetMedia)
+	mediaMu.Lock()
 	wallImages = append(wallImages, makeWallImage([]string{"a"}, 1, 1))
+	mediaMu.Unlock()
 	out, code := cmdImg([]string{"remove", "all"})
-	if code != 0 || len(wallImages) != 0 {
-		t.Fatalf("remove all failed: code=%d out=%q n=%d", code, out, len(wallImages))
+	imgs, _ := currentMediaCopy()
+	if code != 0 || len(imgs) != 0 {
+		t.Fatalf("remove all failed: code=%d out=%q n=%d", code, out, len(imgs))
 	}
 }
 
 func TestVideoStopAll(t *testing.T) {
 	resetMedia()
 	t.Cleanup(resetMedia)
+	mediaMu.Lock()
 	videos = []Video{{X: 1, Y: 1, Playing: true}, {X: 2, Y: 2, Playing: true}}
+	mediaMu.Unlock()
 	out, code := cmdVideo([]string{"stop"})
 	if code != 0 {
 		t.Fatalf("stop code=%d out=%q", code, out)
 	}
-	for i, v := range videos {
+	_, vs := currentMediaCopy()
+	for i, v := range vs {
 		if v.Playing {
 			t.Fatalf("video %d still playing", i)
 		}
@@ -67,9 +75,12 @@ func TestVideoRemoveNoArgDoesNotPanic(t *testing.T) {
 func TestVideoRemoveAll(t *testing.T) {
 	resetMedia()
 	t.Cleanup(resetMedia)
+	mediaMu.Lock()
 	videos = []Video{{X: 1, Y: 1}, {X: 2, Y: 2}}
+	mediaMu.Unlock()
 	out, code := cmdVideo([]string{"remove", "all"})
-	if code != 0 || len(videos) != 0 {
-		t.Fatalf("remove all failed: code=%d out=%q n=%d", code, out, len(videos))
+	_, vs := currentMediaCopy()
+	if code != 0 || len(vs) != 0 {
+		t.Fatalf("remove all failed: code=%d out=%q n=%d", code, out, len(vs))
 	}
 }

@@ -316,7 +316,9 @@ func cmdGoto(args []string) (string, int) {
 				mazeBase = gameMap.width
 			}
 			gameMap.regenSeed(mazeBase, b.Seed)
+			prevFloor := currentFloor
 			currentFloor = b.Floor
+			mediaSwitchFloor(prevFloor, currentFloor)
 			openMode = false
 			doors = nil
 		}

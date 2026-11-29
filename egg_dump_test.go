@@ -26,7 +26,7 @@ func TestEggPatternSymmetry(t *testing.T) {
 			}
 		}
 		if filled == 0 {
-			t.Logf("blank params: %s", eggDebug)
+			t.Logf("blank params: %s", getEggDebug())
 			for r := 0; r < 8; r++ {
 				l := ""
 				for c := 0; c < 8; c++ {
