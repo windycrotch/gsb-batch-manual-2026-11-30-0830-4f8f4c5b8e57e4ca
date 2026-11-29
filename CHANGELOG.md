@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `(*MPD).Clone()`, equivalent to the existing `Clone(*MPD)`, consistent with `(*Period).Clone`
+  and `(*AdaptationSetType).Clone`.
+- Tests covering period timeline derivation, clone independence, re-read/re-assembly and
+  concurrent period queries in `mpd/period_timeline_test.go`.
+
+### Fixed
+
+- `(*Period).GetDuration()` no longer requires an explicit `Period@start`. It derives the start
+  independently, so a static period without a start whose start comes from its predecessor still
+  gets a duration, instead of 0 plus an error.
+- `(*Period).GetDuration()` returns `ErrUnknownPeriodDur` for the last period of a dynamic MPD,
+  rather than inventing a value; it does the same for inconsistent timing (negative duration).
+- `(*MPD).SetParents()` rebuilds parent links for an MPD that has been reassembled from existing
+  Periods, so the periods no longer point at the tree they came from. It also re-links
+  `EmptyAdaptationSet` children, and the `SetParents` methods skip nil elements.
+- `Clone`, `(*MPD).Clone`, `(*Period).Clone` and `(*AdaptationSetType).Clone` set the parent links
+  of the copy into the copy itself, so the clone can derive its own timeline and is fully
+  independent of the original.
+- `(*Period).AbsoluteStart()` reports `ErrParentNotSet` for a nil MPD instead of panicking.
+
 ## [0.19.0] - 2026-10-21
 
 ### Added

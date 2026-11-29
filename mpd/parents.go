@@ -2,18 +2,17 @@ package mpd
 
 // SetParents sets the parent pointers for all children.
 // Call this after xml.Unmarshal of MPD to set the parent pointers.
+//
+// It also re-establishes the links for an MPD that has been reassembled, so
+// that every Period, AdaptationSet and Representation points at the element
+// that actually contains it, and not at an element from an earlier tree.
 func (m *MPD) SetParents() {
 	for _, p := range m.Periods {
-		p.SetParent(m)
-		for _, a := range p.AdaptationSets {
-			a.SetParent(p)
-			for _, r := range a.Representations {
-				r.SetParent(a)
-				for _, sr := range r.SubRepresentations {
-					sr.SetParent(r)
-				}
-			}
+		if p == nil {
+			continue
 		}
+		p.SetParent(m)
+		p.SetParents()
 	}
 }
 
@@ -24,15 +23,25 @@ func (m *MPD) AppendPeriod(p *Period) {
 }
 
 // SetParents sets the parent pointers for all children of p.
+//
+// It sets the parent of AdaptationSets, EmptyAdaptationSets, Representations
+// and SubRepresentations. It does not set the parent of the Period itself,
+// since a Period does not know its MPD. Use MPD.SetParents or
+// MPD.AppendPeriod for that.
 func (p *Period) SetParents() {
 	for _, a := range p.AdaptationSets {
-		a.SetParent(p)
-		for _, r := range a.Representations {
-			r.SetParent(a)
-			for _, sr := range r.SubRepresentations {
-				sr.SetParent(r)
-			}
+		if a == nil {
+			continue
 		}
+		a.SetParent(p)
+		a.SetParents()
+	}
+	for _, a := range p.EmptyAdaptationSets {
+		if a == nil {
+			continue
+		}
+		a.SetParent(p)
+		a.SetParents()
 	}
 }
 
@@ -45,10 +54,11 @@ func (p *Period) AppendAdaptationSet(a *AdaptationSetType) {
 // SetParents sets the parent pointers for all children of a.
 func (a *AdaptationSetType) SetParents() {
 	for _, r := range a.Representations {
-		r.SetParent(a)
-		for _, sr := range r.SubRepresentations {
-			sr.SetParent(r)
+		if r == nil {
+			continue
 		}
+		r.SetParent(a)
+		r.SetParents()
 	}
 }
 
@@ -61,6 +71,9 @@ func (a *AdaptationSetType) AppendRepresentation(r *RepresentationType) {
 // SetParents sets the parent pointers for all children of r.
 func (r *RepresentationType) SetParents() {
 	for _, sr := range r.SubRepresentations {
+		if sr == nil {
+			continue
+		}
 		sr.SetParent(r)
 	}
 }

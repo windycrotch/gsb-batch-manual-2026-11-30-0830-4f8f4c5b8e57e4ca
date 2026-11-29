@@ -129,10 +129,21 @@ func (m *MPD) GetType() string {
 }
 
 // Clone creates a deep copy of mpd and sets parents.
+//
+// The copy is independent of the original: modifying the copy's Periods,
+// AdaptationSets or Representations does not write back to the original. All
+// parent links in the copy point into the copy, so timing methods like
+// Period.GetStart, Period.GetDuration and Period.GetType work on it as well.
 func Clone(mpd *MPD) *MPD {
 	cm := deepcopy.MustAnything(mpd).(*MPD)
 	cm.SetParents()
 	return cm
+}
+
+// Clone returns a deep copy of m with parent links pointing into the copy.
+// It is equivalent to Clone(m).
+func (m *MPD) Clone() *MPD {
+	return Clone(m)
 }
 
 // PatchLocationType is Patch Location Type.
