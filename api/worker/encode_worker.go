@@ -1,12 +1,12 @@
 package worker
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/signal"
 
 	"github.com/alfg/openencoder/api/config"
-	"github.com/alfg/openencoder/api/data"
 	"github.com/alfg/openencoder/api/logging"
 	"github.com/alfg/openencoder/api/types"
 	"github.com/gocraft/work"
@@ -59,6 +59,10 @@ func (c *Context) FindJob(job *work.Job, next work.NextMiddlewareFunc) error {
 }
 
 // SendJob worker handler for running job.
+//
+// The lifecycle is responsible for every status transition: a job that was
+// cancelled before this delivery starts is not touched, and a job that was
+// already claimed by another execution is left to its owner.
 func (c *Context) SendJob(job *work.Job) error {
 	guid := job.ArgString("guid")
 	preset := job.ArgString("preset")
@@ -72,29 +76,14 @@ func (c *Context) SendJob(job *work.Job) error {
 		Destination: destination,
 	}
 
-	// Check if job is cancelled.
-	db := data.New()
-	jobStatus, _ := db.Jobs.GetJobStatusByGUID(guid)
-	if jobStatus == types.JobCancelled {
+	final, err := NewLifecycle(config.Get().WorkDirectory).Run(context.Background(), j)
+	if err != nil {
+		log.Error(err)
 		return nil
 	}
-
-	// Start job.
-	runEncodeJob(j)
-	log.Infof("worker: completed %s!\n", j.Preset)
+	log.Infof("worker: completed %s with status %s", j.Preset, final)
 	return nil
 }
-
-func startJob(id int, j types.Job) {
-	log.Infof("worker: started %s\n", j.Preset)
-
-	// runWorkflow(j)
-	log.Infof("worker: completed %s!\n", j.Preset)
-}
-
-// func (c *Context) Export(job *work.Job) error {
-// 	return nil
-// }
 
 // Config defines configuration for creating a NewWorker.
 type Config struct {

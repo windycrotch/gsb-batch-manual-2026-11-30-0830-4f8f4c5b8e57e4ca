@@ -2,32 +2,71 @@ package encoder
 
 import (
 	"bufio"
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/ioutil"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
+// ffmpegCmd is the ffmpeg executable. It is a variable so tests can point it at
+// a fake binary and exercise the real process handling code.
+var ffmpegCmd = "ffmpeg"
+
 const (
-	ffmpegCmd      = "ffmpeg"
 	updateInterval = time.Second * 5
+
+	// pipeDrainTimeout bounds how long Run waits for the encoder output pipe to
+	// close after the process exited. A process that inherited the pipe (for
+	// example a shell wrapper on Windows) must never keep a job from converging.
+	pipeDrainTimeout = 2 * time.Second
 )
+
+// ErrCancelled is returned by Run when the encoder was stopped because the job
+// was cancelled or its execution was superseded.
+var ErrCancelled = errors.New("cancelled")
+
+// SetFFmpegCommand overrides the ffmpeg executable and returns a function that
+// restores the previous value. It is intended for tests.
+func SetFFmpegCommand(cmd string) func() {
+	previous := ffmpegCmd
+	ffmpegCmd = cmd
+	return func() { ffmpegCmd = previous }
+}
 
 // FFmpeg struct.
 type FFmpeg struct {
-	Progress    progress
-	cmd         *exec.Cmd
-	isCancelled bool
+	cmd *exec.Cmd
+
+	mu       sync.Mutex
+	progress progress
+	cancel   bool
+	finished bool
 }
 
 type progress struct {
-	quit chan struct{}
+	Frame      int
+	FPS        float64
+	Bitrate    float64
+	TotalSize  int
+	OutTimeMS  int
+	OutTime    string
+	DupFrames  int
+	DropFrames int
+	Speed      string
+	Progress   float64
+}
 
+// Snapshot is a point in time copy of the encoder progress. It is safe to read
+// from another goroutine while the encoder is running.
+type Snapshot struct {
 	Frame      int
 	FPS        float64
 	Bitrate    float64
@@ -107,49 +146,151 @@ type filterOptions struct {
 	Acontrast   string `json:"acontrast"`
 }
 
-// Run runs the ffmpeg encoder with options.
-func (f *FFmpeg) Run(input, output, data string) error {
+// ProgressSnapshot returns the latest encoder progress.
+func (f *FFmpeg) ProgressSnapshot() Snapshot {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return Snapshot{
+		Frame:      f.progress.Frame,
+		FPS:        f.progress.FPS,
+		Bitrate:    f.progress.Bitrate,
+		TotalSize:  f.progress.TotalSize,
+		OutTimeMS:  f.progress.OutTimeMS,
+		OutTime:    f.progress.OutTime,
+		DupFrames:  f.progress.DupFrames,
+		DropFrames: f.progress.DropFrames,
+		Speed:      f.progress.Speed,
+		Progress:   f.progress.Progress,
+	}
+}
 
-	// Parse options and add to args slice.
-	args := parseOptions(input, output, data)
+// Done marks the encoder as finished so that a late Cancel becomes a no-op.
+// It is safe to call multiple times.
+func (f *FFmpeg) Done() {
+	f.mu.Lock()
+	f.finished = true
+	f.mu.Unlock()
+}
+
+func (f *FFmpeg) wasCancelled() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cancel
+}
+
+// Run runs the ffmpeg encoder with options.
+//
+// The context controls the lifetime of the encoder process: cancelling it kills
+// the running ffmpeg process immediately instead of waiting for the next
+// progress poll. Run is safe to call from one goroutine while Cancel is called
+// from another.
+func (f *FFmpeg) Run(ctx context.Context, input, output, data string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Parse options and build the command.
+	args, err := parseOptions(input, output, data)
+	if err != nil {
+		return err
+	}
 
 	// Execute command.
 	log.Info("running FFmpeg with options: ", args)
-	f.cmd = exec.Command(ffmpegCmd, args...)
-	stdout, _ := f.cmd.StdoutPipe()
-
-	// Capture stderr (if any).
-	var stderr bytes.Buffer
-	f.cmd.Stderr = &stderr
-	err := f.cmd.Start()
+	cmd := exec.CommandContext(ctx, ffmpegCmd, args...)
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
 	}
 
-	// Send progress updates.
-	go f.trackProgress()
-
-	// Update progress struct.
-	f.updateProgress(stdout)
-
-	err = f.cmd.Wait()
+	// Capture stderr (if any) in a temporary file. Using a file instead of an
+	// io.Writer keeps exec from starting a copy goroutine, so Wait can not block
+	// on a descendant process that inherited the pipe.
+	stderrFile, err := ioutil.TempFile("", "openencoder-ffmpeg-*.log")
 	if err != nil {
-		if f.isCancelled {
-			return errors.New("cancelled")
+		return err
+	}
+	stderrPath := stderrFile.Name()
+	defer func() {
+		stderrFile.Close()
+		os.Remove(stderrPath)
+	}()
+	cmd.Stderr = stderrFile
+
+	// A Cancel that arrives before Run starts still has to win.
+	f.mu.Lock()
+	if f.finished {
+		f.mu.Unlock()
+		return ErrCancelled
+	}
+	alreadyCancelled := f.cancel
+	f.cmd = cmd
+	f.mu.Unlock()
+	if alreadyCancelled {
+		return ErrCancelled
+	}
+
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	// A Cancel that raced with Start could not see the process yet; kill it now.
+	if f.wasCancelled() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
 		}
-		f.finish()
-		return err
+		_ = cmd.Wait()
+		return ErrCancelled
 	}
-	f.finish()
+
+	// Drain stdout and record the latest progress until the pipe closes. This
+	// must run concurrently, otherwise a cancelled process could block while
+	// writing to a pipe nobody reads.
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		f.updateProgress(stdout)
+	}()
+
+	waitErr := cmd.Wait()
+
+	// Unblock the progress reader in case a descendant process still holds the
+	// write end of the pipe; the job must converge either way.
+	select {
+	case <-drainDone:
+	case <-time.After(pipeDrainTimeout):
+		log.Warn("timed out draining ffmpeg output")
+	}
+
+	if ctx.Err() != nil || f.wasCancelled() {
+		return ErrCancelled
+	}
+	if waitErr != nil {
+		return fmt.Errorf("ffmpeg failed: %w", waitErr)
+	}
 	return nil
 }
 
 // Cancel stops an FFmpeg job from running.
 func (f *FFmpeg) Cancel() {
 	log.Warn("killing ffmpeg process")
-	f.isCancelled = true
-	if err := f.cmd.Process.Kill(); err != nil {
+
+	f.mu.Lock()
+	if f.finished {
+		f.mu.Unlock()
+		return
+	}
+	f.cancel = true
+	cmd := f.cmd
+	f.mu.Unlock()
+
+	if cmd == nil || cmd.Process == nil {
+		// Run has not started the process yet; it observes f.cancel and stops.
+		return
+	}
+	if err := cmd.Process.Kill(); err != nil {
 		log.Warn("failed to kill process: ", err)
+		return
 	}
 	log.Warn("killed ffmpeg process")
 }
@@ -173,66 +314,53 @@ func (f *FFmpeg) updateProgress(stdout io.ReadCloser) {
 }
 
 func (f *FFmpeg) setProgressParts(parts []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	for i := 0; i < len(parts); i++ {
 		progressSplit := strings.Split(parts[i], "=")
+		if len(progressSplit) < 2 {
+			continue
+		}
 		k := progressSplit[0]
 		v := progressSplit[1]
 
 		switch k {
 		case "frame":
 			frame, _ := strconv.Atoi(v)
-			f.Progress.Frame = frame
+			f.progress.Frame = frame
 		case "fps":
 			fps, _ := strconv.ParseFloat(v, 64)
-			f.Progress.FPS = fps
+			f.progress.FPS = fps
 		case "bitrate":
 			v = strings.Replace(v, "kbits/s", "", -1)
 			bitrate, _ := strconv.ParseFloat(v, 64)
-			f.Progress.Bitrate = bitrate
+			f.progress.Bitrate = bitrate
 		case "total_size":
 			size, _ := strconv.Atoi(v)
-			f.Progress.TotalSize = size
+			f.progress.TotalSize = size
 		case "out_time_ms":
 			outTimeMS, _ := strconv.Atoi(v)
-			f.Progress.OutTimeMS = outTimeMS
+			f.progress.OutTimeMS = outTimeMS
 		case "out_time":
-			f.Progress.OutTime = v
+			f.progress.OutTime = v
 		case "dup_frames":
 			frames, _ := strconv.Atoi(v)
-			f.Progress.DupFrames = frames
+			f.progress.DupFrames = frames
 		case "drop_frames":
 			frames, _ := strconv.Atoi(v)
-			f.Progress.DropFrames = frames
+			f.progress.DropFrames = frames
 		case "speed":
-			f.Progress.Speed = v
+			f.progress.Speed = v
 		case "progress":
 			progress, _ := strconv.ParseFloat(v, 64)
-			f.Progress.Progress = progress
+			f.progress.Progress = progress
 		}
 	}
-}
-
-func (f *FFmpeg) trackProgress() {
-	f.Progress.quit = make(chan struct{})
-	ticker := time.NewTicker(updateInterval)
-
-	for {
-		select {
-		case <-f.Progress.quit:
-			ticker.Stop()
-			return
-		case <-ticker.C:
-			// log.Info((f.Progress)
-		}
-	}
-}
-
-func (f *FFmpeg) finish() {
-	close(f.Progress.quit)
 }
 
 // Utilities for parsing ffmpeg options.
-func parseOptions(input, output, data string) []string {
+func parseOptions(input, output, data string) ([]string, error) {
 	args := []string{
 		"-hide_banner",
 		"-loglevel", "error", // Set loglevel to fail job on errors.
@@ -243,7 +371,7 @@ func parseOptions(input, output, data string) []string {
 	// Decode JSON get options list from data.
 	options := &ffmpegOptions{}
 	if err := json.Unmarshal([]byte(data), &options); err != nil {
-		panic(err)
+		return nil, err
 	}
 
 	// If raw options provided, add the list of raw options from ffmpeg presets.
@@ -252,7 +380,7 @@ func parseOptions(input, output, data string) []string {
 			args = append(args, strings.Split(v, " ")...)
 		}
 		args = append(args, output)
-		return args
+		return args, nil
 	}
 
 	// Set options from struct.
@@ -265,7 +393,7 @@ func parseOptions(input, output, data string) []string {
 
 	// Add output arg last.
 	args = append(args, output)
-	return args
+	return args, nil
 }
 func setFormatFlags(opt formatOptions) []string {
 	args := []string{}

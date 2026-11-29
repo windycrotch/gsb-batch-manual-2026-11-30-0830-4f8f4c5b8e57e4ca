@@ -1,12 +1,5 @@
 package worker
 
-import "time"
-
-// Worker constants.
-const (
-	ProgressInterval = time.Second * 5
-)
-
 // Worker variables.
 var (
 	AlertMessageFormat = `

@@ -1,6 +1,7 @@
 package net
 
 import (
+	"context"
 	"errors"
 
 	"github.com/alfg/openencoder/api/data"
@@ -8,7 +9,10 @@ import (
 )
 
 // Download downloads a job source based on the driver setting.
-func Download(job types.Job) error {
+//
+// The context aborts the download when the job is cancelled or its execution is
+// superseded. Progress is reported through report (may be nil).
+func Download(ctx context.Context, job types.Job, report func(float64)) error {
 	db := data.New()
 	setting, err := db.Settings.GetSetting(types.StorageDriver)
 	if err != nil {
@@ -17,15 +21,9 @@ func Download(job types.Job) error {
 	driver := setting.Value
 
 	if driver == "s3" {
-		if err := s3Download(job); err != nil {
-			return err
-		}
-		return nil
+		return s3Download(ctx, job, report)
 	} else if driver == "ftp" {
-		if err := ftpDownload(job); err != nil {
-			return err
-		}
-		return nil
+		return ftpDownload(ctx, job, report)
 	}
 	return errors.New("no driver set")
 }
@@ -51,18 +49,10 @@ func GetPresignedURL(job types.Job) (string, error) {
 	return str, nil
 }
 
-// S3Download sets the download function.
-func s3Download(job types.Job) error {
+// S3Download downloads a job source from S3.
+func s3Download(ctx context.Context, job types.Job, report func(float64)) error {
 	db := data.New()
 	settings := db.Settings.GetSettings()
-
-	// Get job data.
-	j, err := db.Jobs.GetJobByGUID(job.GUID)
-	if err != nil {
-		log.Error(err)
-		return err
-	}
-	encodeID := j.EncodeID
 
 	config := S3Config{
 		AccessKey:      types.GetSetting(types.S3AccessKey, settings),
@@ -74,16 +64,23 @@ func s3Download(job types.Job) error {
 	}
 	s3 := NewS3(config)
 
-	// Download with progress updates.
-	go trackTransferProgress(encodeID, s3)
-	err = s3.Download(job)
-	close(progressCh)
+	// Report progress while the transfer runs.
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		progressReporter(stop, report, s3.GetProgress)
+	}()
 
+	err := s3.Download(ctx, job)
+
+	close(stop)
+	<-done
 	return err
 }
 
-// FTPDownload sets the FTP download function.
-func ftpDownload(job types.Job) error {
+// FTPDownload downloads a job source over FTP.
+func ftpDownload(ctx context.Context, job types.Job, report func(float64)) error {
 	db := data.New()
 	settings := db.Settings.GetSettings()
 
@@ -92,6 +89,5 @@ func ftpDownload(job types.Job) error {
 	pass := types.GetSetting(types.FTPPassword, settings)
 
 	f := NewFTP(addr, user, pass)
-	err := f.Download(job)
-	return err
+	return f.Download(ctx, job, report)
 }

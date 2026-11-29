@@ -88,6 +88,7 @@ Jobs API resource.
 | **GET** | [/api/jobs](#list-jobs) | Get jobs list. |
 | **GET** | [/api/jobs/:job_id](#get-job) | Get job details. |
 | **GET** | [/api/jobs/:job_id/status](#get-job-status) | Get job status. |
+| **PUT** | [/api/jobs/:job_id](#update-job) | Update job status. |
 | **POST** | [/api/jobs/:job_id/cancel](#cancel-job) | Cancel job. |
 | **POST** | [/api/jobs/:job_id/restart](#restart-job) | Restart job. |
 
@@ -195,10 +196,50 @@ Content-Type: application/json
 
 ---
 
+#### Update Job
+```
+PUT /api/jobs/:job_id
+```
+
+Updates the job status. Only legal lifecycle transitions are accepted; an
+illegal transition (for example a running job jumping straight to `completed`,
+or a `cancelled` job being changed to `completed`) returns `409 Conflict` and
+leaves the status unchanged. Unknown status values return `400 Bad Request`.
+
+Allowed transitions:
+
+| From | To |
+| ---- | -- |
+| queued | downloading, cancelled, error |
+| downloading | probing, cancelled, error |
+| probing | encoding, cancelled, error |
+| encoding | uploading, cancelled, error |
+| uploading | cancelled, error |
+| restarting | queued, downloading, cancelled, error |
+
+##### Response
+```
+Content-Type: application/json
+```
+```json
+{
+  "id": 2,
+  "guid": "bkl9gbj5bidgus7kjoog",
+  "status": "encoding"
+}
+```
+
+---
+
 #### Cancel Job
 ```
 POST /api/jobs/:job_id/cancel
 ```
+
+Cancels a job in any stage. The running worker stops at its next checkpoint,
+does not enter a later stage, and cleans up its temporary working directory.
+Cancelling a job that is already `completed`, `cancelled` or `error` returns
+success but leaves the status unchanged and does not start a new execution.
 
 ##### Response
 ```
@@ -207,6 +248,8 @@ Content-Type: application/json
 ```json
 {
   "status": 200,
+  "cancelled": true,
+  "job_status": "cancelled"
 }
 ```
 
@@ -217,6 +260,13 @@ Content-Type: application/json
 POST /api/jobs/:job_id/restart
 ```
 
+Restarts a stopped job. Only jobs in `error`, `cancelled` or `completed` may
+be restarted; the status returns to `queued` and exactly one queue message is
+delivered. Any late progress write from the previous execution is discarded.
+
+Restarting a `queued`, `downloading`, `probing`, `encoding` or `uploading` job
+returns `409 Conflict` and leaves the status unchanged without enqueuing work.
+
 ##### Response
 ```
 Content-Type: application/json
@@ -224,6 +274,7 @@ Content-Type: application/json
 ```json
 {
   "status": 200,
+  "job_status": "queued"
 }
 ```
 

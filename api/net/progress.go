@@ -1,6 +1,7 @@
 package net
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -11,13 +12,23 @@ import (
 )
 
 // ProgressWriter tracks the download progress.
+//
+// When a context is set the writer refuses further writes once it is cancelled,
+// so an aborted transfer stops copying data immediately instead of finishing the
+// file it was downloading.
 type ProgressWriter struct {
 	written int64
 	writer  io.WriterAt
 	size    int64
+	ctx     context.Context
 }
 
 func (pw *ProgressWriter) WriteAt(p []byte, off int64) (int, error) {
+	if pw.ctx != nil {
+		if err := pw.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	atomic.AddInt64(&pw.written, int64(len(p)))
 	// percentageDownloaded := float32(pw.written*100) / float32(pw.size)
 	// fmt.Printf("File size:%d downloaded:%d percentage:%.2f%%\r", pw.size, pw.written, percentageDownloaded)
@@ -56,13 +67,24 @@ type ProgressReader struct {
 	size     int64
 	read     int64
 	Progress int
+	ctx      context.Context
 }
 
 func (r *ProgressReader) Read(p []byte) (int, error) {
+	if r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	return r.fp.Read(p)
 }
 
 func (r *ProgressReader) ReadAt(p []byte, off int64) (int, error) {
+	if r.ctx != nil {
+		if err := r.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
 	n, err := r.fp.ReadAt(p, off)
 	if err != nil {
 		return n, err

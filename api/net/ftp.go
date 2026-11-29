@@ -2,6 +2,7 @@ package net
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net/textproto"
 	"net/url"
@@ -37,9 +38,16 @@ func NewFTP(addr string, username string, password string) *FTP {
 	}
 }
 
-// Download download a file from an FTP connection.
-func (f *FTP) Download(job types.Job) error {
+// Download download a file from an FTP connection. The context aborts the
+// transfer when the job is cancelled or its execution is superseded.
+func (f *FTP) Download(ctx context.Context, job types.Job, report func(float64)) error {
 	log.Info("downloading from FTP: ", job.Source)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Create FTP connection.
 	c, err := ftp.Dial(f.Addr, ftp.DialWithTimeout(f.Timeout*time.Second))
@@ -67,13 +75,21 @@ func (f *FTP) Download(job types.Job) error {
 
 	reader := bufio.NewReader(resp)
 	p := make([]byte, 1024*4)
+	var written int64
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		n, err := reader.Read(p)
 		if err == io.EOF {
 			break
 		}
+		if err != nil {
+			return err
+		}
 		outputFile.Write(p[:n])
+		written += int64(n)
 	}
 
 	// Quit connection.
@@ -84,29 +100,42 @@ func (f *FTP) Download(job types.Job) error {
 	return err
 }
 
-// Upload uploads a file to FTP.
-func (f *FTP) Upload(job types.Job) error {
+// Upload uploads a file to FTP. The context aborts the transfer when the job is
+// cancelled or its execution is superseded.
+func (f *FTP) Upload(ctx context.Context, job types.Job, report func(float64)) error {
 	log.Info("uploading files to FTP: ", job.Destination)
 	defer log.Info("upload complete")
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Get list of files in output dir.
 	filelist := []string{}
 	filepath.Walk(path.Dir(job.LocalSource)+"/dst", func(path string, f os.FileInfo, err error) error {
-		if isDirectory(path) {
+		if err != nil || f == nil || f.IsDir() {
 			return nil
 		}
 		filelist = append(filelist, path)
 		return nil
 	})
 
-	f.uploadDir(filelist, job)
-	return nil
+	return f.uploadDir(ctx, filelist, job)
 }
 
-func (f *FTP) uploadDir(filelist []string, job types.Job) {
+func (f *FTP) uploadDir(ctx context.Context, filelist []string, job types.Job) error {
 	for _, file := range filelist {
-		f.uploadFile(file, job)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := f.uploadFile(file, job); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // UploadFile uploads a file from an FTP connection.

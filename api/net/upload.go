@@ -1,6 +1,7 @@
 package net
 
 import (
+	"context"
 	"errors"
 
 	"github.com/alfg/openencoder/api/data"
@@ -8,7 +9,10 @@ import (
 )
 
 // Upload uploads a job based on the driver setting.
-func Upload(job types.Job) error {
+//
+// The context aborts the upload when the job is cancelled or its execution is
+// superseded. Progress is reported through report (may be nil).
+func Upload(ctx context.Context, job types.Job, report func(float64)) error {
 	db := data.New()
 	driver, err := db.Settings.GetSetting(types.StorageDriver)
 	if err != nil {
@@ -16,21 +20,15 @@ func Upload(job types.Job) error {
 	}
 
 	if driver.Value == "s3" {
-		if err := s3Upload(job); err != nil {
-			return err
-		}
-		return nil
+		return s3Upload(ctx, job, report)
 	} else if driver.Value == "ftp" {
-		if err := ftpUpload(job); err != nil {
-			return err
-		}
-		return nil
+		return ftpUpload(ctx, job, report)
 	}
 	return errors.New("no driver set")
 }
 
-// GetUploader gets the upload function.
-func s3Upload(job types.Job) error {
+// s3Upload uploads a job to S3.
+func s3Upload(ctx context.Context, job types.Job, report func(float64)) error {
 	// Get credentials from settings.
 	db := data.New()
 	settings := db.Settings.GetSettings()
@@ -44,24 +42,24 @@ func s3Upload(job types.Job) error {
 		OutboundBucket: types.GetSetting(types.S3OutboundBucket, settings),
 	}
 
-	// Get job data.
-	j, err := db.Jobs.GetJobByGUID(job.GUID)
-	if err != nil {
-		log.Error(err)
-		return err
-	}
-	encodeID := j.EncodeID
-
 	s3 := NewS3(config)
-	go trackTransferProgress(encodeID, s3)
-	err = s3.Upload(job)
-	close(progressCh)
 
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		progressReporter(stop, report, s3.GetProgress)
+	}()
+
+	err := s3.Upload(ctx, job)
+
+	close(stop)
+	<-done
 	return err
 }
 
-// GetFTPUploader sets the FTP upload function.
-func ftpUpload(job types.Job) error {
+// ftpUpload uploads a job over FTP.
+func ftpUpload(ctx context.Context, job types.Job, report func(float64)) error {
 	db := data.New()
 	settings := db.Settings.GetSettings()
 
@@ -70,6 +68,5 @@ func ftpUpload(job types.Job) error {
 	pass := types.GetSetting(types.FTPPassword, settings)
 
 	f := NewFTP(addr, user, pass)
-	err := f.Upload(job)
-	return err
+	return f.Upload(ctx, job, report)
 }

@@ -53,7 +53,7 @@
             @click="onClickCancel(data.item.id)">❌</b-button>
           <b-button
             variant="light"
-            v-if="['error', 'cancelled'].includes(data.item.status)"
+            v-if="['error', 'cancelled', 'completed'].includes(data.item.status)"
             @click="onClickRestart(data.item.id)">&#10227;</b-button>
         </b-button-group>
       </template>
