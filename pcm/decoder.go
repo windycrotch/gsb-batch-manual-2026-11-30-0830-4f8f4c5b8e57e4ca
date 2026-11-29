@@ -107,25 +107,44 @@ func NewDecoder(r io.Reader, opts ...Option) (*Decoder, error) {
 // internal buffers and the internal decoder's allocations so a consumer that
 // decodes many clips can pool decoders with zero per-stream allocation after
 // warm-up.
+//
+// Every call clears the previous stream's state first: the pending PCM window,
+// the info, and any latched terminal error. A failed Reset (a nil reader, a raw
+// AudioSpecificConfig this decoder rejects, or an ADTS source with no usable
+// header) therefore leaves zeroed Info and no pending PCM, and latches the error
+// so Read and WriteTo return it rather than resuming the previous stream's
+// decode. Only a successful Reset clears the latch.
 func (d *Decoder) Reset(r io.Reader, opts ...Option) error {
-	if r == nil {
-		return fmt.Errorf("go-aac/pcm: nil reader")
-	}
 	var c config
 	for _, o := range opts {
 		o(&c)
 	}
-	if d.br == nil {
-		d.br = bufio.NewReaderSize(r, 1<<16)
-	} else {
-		d.br.Reset(r)
-	}
+	// Clear every piece of per-stream state before any work that can fail, so a
+	// failed Reset (a nil reader, a raw config this decoder cannot take, or a
+	// source with no usable ADTS header) leaves no metadata or buffered PCM from
+	// the previous stream. d.err is latched below on every failure, so Read and
+	// WriteTo stop with that error instead of resuming the old stream's decode;
+	// this is what makes a pooled decoder safe even when the caller ignores the
+	// Reset return value.
 	d.buf = d.buf[:0]
 	d.pending = nil
 	d.done = false
 	d.err = nil
 	d.raw = c.raw
 	d.info = Info{} // cleared up front so a failed Reset leaves no stale metadata
+
+	if r == nil {
+		// Latch the misuse like any other failed Reset rather than returning with
+		// the previous stream's state intact: the Decoder is unbound and must not
+		// keep decoding the reader it was last given.
+		d.err = fmt.Errorf("go-aac/pcm: nil reader")
+		return d.err
+	}
+	if d.br == nil {
+		d.br = bufio.NewReaderSize(r, 1<<16)
+	} else {
+		d.br.Reset(r)
+	}
 
 	if c.raw {
 		if err := d.resetRawDec(c.asc); err != nil {
@@ -396,13 +415,17 @@ func (d *Decoder) decodeNextFrame() error {
 
 // Read fills p with interleaved little-endian S16 PCM. It returns (0, io.EOF)
 // at a clean stream end and returns any latched terminal error on every later
-// call.
+// call, including a zero-length Read, so a caller draining in a loop can never
+// spin past a latched error.
 func (d *Decoder) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
+	// The latched terminal error takes precedence over the zero-length shortcut:
+	// a latched failure must be reproduced on every Read until a successful
+	// Reset, not swallowed because the caller happened to pass an empty slice.
 	if d.err != nil {
 		return 0, d.err
+	}
+	if len(p) == 0 {
+		return 0, nil
 	}
 	for len(d.pending) == 0 {
 		if err := d.decodeNextFrame(); err != nil {

@@ -120,6 +120,14 @@
 // match). A pooled Decoder decodes at zero allocations per frame in steady
 // state.
 //
+// A terminal error (a corrupt stream, an unsupported stream, or an underlying
+// reader failure, which is surfaced unchanged rather than relabeled) is latched:
+// every later Read and WriteTo returns it, and the pending PCM of the failed
+// stream is dropped. Only a successful Reset clears the latch and re-arms the
+// decoder for a new source. Reset clears the previous stream's pending PCM and
+// Info up front, so a failed Reset leaves zeroed Info and no buffered audio and
+// the decoder will not silently continue the previous stream.
+//
 // # Concurrency
 //
 // An Encoder is not safe for concurrent use; use one per goroutine, and the

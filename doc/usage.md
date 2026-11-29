@@ -82,6 +82,16 @@ steady state. Raw access units plus an `AudioSpecificConfig` are opt in via
 `aacpcm.DecodeInterleavedLimit(r, maxBytes)` bounds the allocation for untrusted
 input (`aacpcm.ErrDecodeLimit` when the limit is hit).
 
+A terminal error is latched: after a corrupt or unsupported stream, or an
+underlying reader failure (surfaced unchanged, not relabeled as corruption or
+EOF), every later `Read` and `WriteTo` returns that error and the pending PCM of
+the failed stream is dropped. Only a successful `Reset` clears the latch and
+re-arms the decoder. `Reset` also clears the previous stream's `Info` and
+buffered PCM up front, so a failed `Reset` leaves zeroed `Info` and no audio; a
+pooled decoder re-armed with `Reset` reports each new stream's sample rate and
+channel count, which makes swapping a decoder between clips of different
+configurations safe.
+
 Live ingest (RTSP, HLS, HTTP or UDP) delivers access units one at a time, with
 loss and corruption, so there is a frame-level decoder that needs no reader in
 between: `aacpcm.NewADTSDecoder()` for self-describing ADTS frames, or
