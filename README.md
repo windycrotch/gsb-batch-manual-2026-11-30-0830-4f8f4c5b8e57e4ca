@@ -245,6 +245,7 @@ The `matchmaker` module provides queue-based matchmaking that groups sessions in
 Features:
 
 - **Non-blocking queue operations**: `AddToQueue()` and `RemoveFromQueue()` send commands to a worker goroutine
+- **Automatic disconnect cleanup**: sessions that disconnect while queued or matched are removed and their slot is reused immediately
 - **Main and waiting queues**: Keeps a main queue and an optional waiting queue when the main queue reaches capacity
 - **Automatic room creation**: Creates Adler rooms when enough players are queued
 - **JSON event notifications**: Sends events to sessions as they move through the queue
@@ -298,10 +299,28 @@ a.HandleMessage(func(s *adler.Session, msg []byte) {
 
 Both queue methods return `ErrSessionNil` for a nil session and `ErrMatchmakerBusy`
 when the shared command buffer is full. A nil error means the command was accepted,
-not that the worker has completed it. A busy error means the command was not accepted;
-logging it reports the failure but does not complete cleanup. Applications requiring
-guaranteed removal must arrange a later retry. Do not wait for buffer space from a
+not that the worker has completed it.
+
+A busy `RemoveFromQueue` is **not** dropped. The matchmaker records the removal
+intent and applies it from the worker as soon as it can make progress, and it also
+purges sessions whose connection has closed whenever it reconciles the queues, so a
+dropped player never keeps a queue slot. A busy `AddToQueue` is still not accepted;
+call it again if the player should be queued. Do not wait for buffer space from a
 callback running on the matchmaker worker, since that worker drains the same buffer.
+
+`NewMatchmaker` installs a disconnect listener and a room-leave listener on the
+Adler instance, so a session that disconnects while queued or matched is cleaned up
+automatically even if the application never calls `RemoveFromQueue`. These are
+registered through `AddDisconnectListener`/`AddRoomLeaveListener`, which compose with
+`HandleDisconnect`/`OnRoomLeave` instead of replacing them.
+
+Queue operations are idempotent per session: a session is never present in both the
+main and waiting queues, never twice in the same queue, and removing a session that
+is not queued is a no-op. When a matched room is deleted because every member left,
+the sessions' match state and room id are cleared, so a later `AddToQueue` treats the
+session as a brand-new player. A session that is already playing in its matched room
+is never pulled into another room by later queue activity; you can inspect the current
+status with `mm.MatchState(s)`.
 
 `WithCommandBuffer(size)` configures the capacity of pending add/remove commands
 (default: 1024). This is separate from `WithQueueLength(size)`, which limits players

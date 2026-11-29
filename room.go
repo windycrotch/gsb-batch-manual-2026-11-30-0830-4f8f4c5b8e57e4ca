@@ -115,9 +115,7 @@ func (r *Room) Join(s *Session) error {
 			prev.handlers.onLeave(s)
 		}
 
-		if prev.adler.handlers.onRoomLeave != nil {
-			prev.adler.handlers.onRoomLeave(s, prev)
-		}
+		prev.adler.runRoomLeaveHandlers(s, prev)
 
 		// remove previous room if it doesn't have sessions
 		// to-do config flag
@@ -161,9 +159,7 @@ func (r *Room) Leave(s *Session) {
 		r.handlers.onLeave(s)
 	}
 
-	if r.adler.handlers.onRoomLeave != nil {
-		r.adler.handlers.onRoomLeave(s, r)
-	}
+	r.adler.runRoomLeaveHandlers(s, r)
 
 	if empty {
 		r.adler.removeRoomIfEmpty(r)

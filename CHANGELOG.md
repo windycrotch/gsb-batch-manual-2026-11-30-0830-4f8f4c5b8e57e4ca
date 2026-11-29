@@ -7,6 +7,28 @@ All notable changes for this project are documented here.
 - [x] Replace gobwas/ws with gws for ~2x throughput improvement and lower memory footprint
 - [ ] Implement matchmaking based on ELO ranking, including configurable ranking buckets and match quality rules.
 
+## 1.7.0
+
+### Fixed
+
+- Remove a session from the main and waiting matchmaking queues when its connection disconnects, instead of leaving the slot occupied forever and starving players in the waiting queue.
+- Retry a removal rejected because the matchmaking command buffer is full. The removal intent is remembered and applied by the worker, and sessions whose connection closed are purged on every reconcile, so a busy buffer can no longer strand a queue slot.
+- Re-evaluate promotion and room creation immediately after any queue change, so a freed main-queue slot is filled from the waiting queue right away.
+- Clear a matched session's queue status and room id when its match room is deleted after every member left, so a later reconnect or `AddToQueue` is handled as a brand-new player instead of a stale "playing" session.
+- Never pull a session that is already playing in its matched room into another room when later queue activity triggers matchmaking.
+
+### Changed
+
+- `RemoveFromQueue` is idempotent and always safe to call; removing a session that is not queued is a no-op, and repeated adds cannot place a session in both queues or twice in the same queue.
+- `AddToQueue` cancels a removal that is still pending for the same session, so an add issued after a busy removal wins.
+- `NewMatchmaker` now installs disconnect and room-leave listeners itself, so applications no longer need to call `RemoveFromQueue` from `HandleDisconnect`.
+- Added `Session.IsClosed`, `Adler.AddDisconnectListener`, `Adler.AddRoomLeaveListener`, and `Matchmaker.MatchState` to support reliable cleanup and diagnostics without replacing application handlers.
+
+### Migration Notes
+
+- Applications that previously retried a rejected `RemoveFromQueue` themselves can stop doing so; the matchmaker now guarantees the removal. A busy `AddToQueue` is still not accepted and should be retried by the caller if the player must be queued.
+- Disconnect and room-leave listeners added by the matchmaker compose with `HandleDisconnect`/`OnRoomLeave`; existing handlers keep being called.
+
 ## 1.6.0
 
 ### Added
@@ -14,6 +36,7 @@ All notable changes for this project are documented here.
 - `Session.CloseWithCode(uint16, string)` to queue a WebSocket close frame with a status code and reason, with forced disconnection after two seconds if the peer does not finish the handshake.
 - UTF-8-safe truncation of close reasons to the RFC 6455 limit of 123 bytes.
 - Regression tests for room closure during joins, concurrent empty-room cleanup, binary broadcasts excluding the sender, close-frame payloads, and unresponsive peers.
+- Real-WebSocket regression tests for matchmaker disconnect cleanup, saturated command buffers, waiting-queue promotion, idempotent add/remove, and stale room state after empty-room deletion.
 
 ### Fixed
 

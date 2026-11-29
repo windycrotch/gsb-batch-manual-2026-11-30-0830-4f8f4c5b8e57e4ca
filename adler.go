@@ -30,6 +30,8 @@ type handlers struct {
 	pongHandler              sessionFunc
 	onRoomLeave              roomSessionFunc
 	onRoomJoin               roomSessionFunc
+	disconnectListeners      []sessionFunc
+	roomLeaveListeners       []roomSessionFunc
 }
 
 // Adler is the main websocket server orchestrator.
@@ -127,10 +129,37 @@ func (a *Adler) HandleRequest(w http.ResponseWriter, r *http.Request) error {
 	a.core.unregister(session)
 
 	session.close()
-	if a.handlers.disconnectHandler != nil {
-		a.handlers.disconnectHandler(session)
-	}
+	a.runDisconnectHandlers(session)
 	return nil
+}
+
+// runDisconnectHandlers invokes the primary disconnect callback (if any) and
+// every listener registered through AddDisconnectListener, in registration
+// order. Adding a listener never replaces an existing disconnect callback.
+func (a *Adler) runDisconnectHandlers(s *Session) {
+	if a.handlers.disconnectHandler != nil {
+		a.handlers.disconnectHandler(s)
+	}
+
+	for _, listener := range a.handlers.disconnectListeners {
+		if listener != nil {
+			listener(s)
+		}
+	}
+}
+
+// runRoomLeaveHandlers invokes the primary OnRoomLeave callback (if any) and
+// every listener registered through AddRoomLeaveListener.
+func (a *Adler) runRoomLeaveHandlers(s *Session, r *Room) {
+	if a.handlers.onRoomLeave != nil {
+		a.handlers.onRoomLeave(s, r)
+	}
+
+	for _, listener := range a.handlers.roomLeaveListeners {
+		if listener != nil {
+			listener(s, r)
+		}
+	}
 }
 
 func (a *Adler) broadcast(msg []byte, messageType gws.Opcode, fn ...func(*Session) bool) error {
@@ -318,6 +347,19 @@ func (a *Adler) OnRoomLeave(fn func(*Session, *Room)) {
 	a.handlers.onRoomLeave = fn
 }
 
+// AddRoomLeaveListener appends a callback that is invoked on every room leave in
+// addition to the OnRoomLeave callback.
+//
+// Unlike OnRoomLeave, calling this method does not replace a previously
+// registered listener, which makes it safe for components such as the
+// matchmaker to observe leaves without clobbering application handlers.
+func (a *Adler) AddRoomLeaveListener(fn func(*Session, *Room)) {
+	if fn == nil {
+		return
+	}
+	a.handlers.roomLeaveListeners = append(a.handlers.roomLeaveListeners, fn)
+}
+
 // HandleConnect registers a callback triggered when a websocket session starts.
 func (a *Adler) HandleConnect(fn func(*Session)) {
 	a.handlers.connectHandler = fn
@@ -330,6 +372,19 @@ func (a *Adler) HandleClose(fn func(*Session, int, string)) {
 // HandleDisconnect registers a callback triggered when a websocket session ends.
 func (a *Adler) HandleDisconnect(fn func(*Session)) {
 	a.handlers.disconnectHandler = fn
+}
+
+// AddDisconnectListener appends a callback invoked on every session disconnect
+// in addition to the HandleDisconnect callback.
+//
+// Unlike HandleDisconnect, calling this method does not replace a previously
+// registered listener. The matchmaker uses it so its queue cleanup composes
+// with application disconnect handlers.
+func (a *Adler) AddDisconnectListener(fn func(*Session)) {
+	if fn == nil {
+		return
+	}
+	a.handlers.disconnectListeners = append(a.handlers.disconnectListeners, fn)
 }
 
 // HandlePong registers a callback for pong events.

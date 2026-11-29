@@ -133,6 +133,15 @@ func (s *Session) isClosed() bool {
 	return s.closed
 }
 
+// IsClosed reports whether the session has already been closed, for example
+// after its read loop ended or the server forced the connection shut.
+//
+// Components layered on top of Adler (such as the matchmaker) use this to stop
+// tracking a session that can no longer receive messages.
+func (s *Session) IsClosed() bool {
+	return s.isClosed()
+}
+
 // close marks the session as closed and releases connection resources once.
 func (s *Session) close() {
 	s.mu.Lock()

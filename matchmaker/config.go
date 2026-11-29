@@ -49,11 +49,18 @@ type MatchmakingOption func(*MatchmakingConfig)
 // partial room is allowed by the timeout/min-size rules, the matchmaker creates
 // an Adler room, joins the selected sessions to it, stores the room id in each
 // session, and broadcasts a match_found event.
+//
+// NewMatchmaker also installs disconnect and room-leave listeners on the Adler
+// instance so a dropped connection stops occupying a queue slot. These listeners
+// compose with application handlers registered through HandleDisconnect and
+// OnRoomLeave instead of replacing them.
 func NewMatchmaker(a *adler.Adler, opts ...MatchmakingOption) *Matchmaker {
 	cfg := newMatchmakingConfig(opts...)
 
 	m := &Matchmaker{
 		commands:           make(chan matchmakingCommand, cfg.CommandBuffer),
+		wake:               make(chan struct{}, 1),
+		pendingRemovals:    map[*adler.Session]struct{}{},
 		waitQueue:          list.New(),
 		queue:              list.New(),
 		inWaitQueueMap:     map[*adler.Session]*list.Element{},
@@ -63,6 +70,11 @@ func NewMatchmaker(a *adler.Adler, opts ...MatchmakingOption) *Matchmaker {
 		roomSize:           cfg.RoomSize,
 		minRoomSize:        cfg.MinRoomSize,
 		partialRoomTimeout: cfg.PartialRoomTimeout,
+	}
+
+	if a != nil {
+		a.AddRoomLeaveListener(m.handleRoomLeave)
+		a.AddDisconnectListener(m.handleSessionDisconnect)
 	}
 
 	go m.run()
