@@ -110,6 +110,38 @@ func TestFacadeAudioSpeedInvalid(t *testing.T) {
 	}
 }
 
+// TestFacadeAudioSpeedMixInvalid: a non-positive factor on the fused mix-and-
+// speed handle is rejected with audio.ErrInvalidSpeed rather than building a
+// node that silently passes the inputs through.
+func TestFacadeAudioSpeedMixInvalid(t *testing.T) {
+	if !genmedia.Available() {
+		t.Skip("ffmpeg/ffprobe not available")
+	}
+	path, err := genmedia.SineAudio(t.TempDir(), "sine.wav", 440, 1.0, 44100)
+	if err != nil {
+		t.Fatalf("gen sine: %v", err)
+	}
+	a, err := mgo.OpenAudio(path)
+	if err != nil {
+		t.Fatalf("open audio: %v", err)
+	}
+	defer a.Close()
+
+	for _, f := range []float64{0, -1, -2.25} {
+		if got := mgo.SpeedMix(f, a).Err(); !errors.Is(got, audio.ErrInvalidSpeed) {
+			t.Fatalf("SpeedMix(%v).Err() = %v, want ErrInvalidSpeed", f, got)
+		}
+	}
+	hm := mgo.SpeedMix(2, a)
+	if hm.Err() != nil {
+		t.Fatalf("SpeedMix(2).Err() = %v, want nil", hm.Err())
+	}
+	// A valid mix carries the warp in its duration: 1s source at 2x is 0.5s.
+	if d := hm.Duration(); d < 450*time.Millisecond || d > 550*time.Millisecond {
+		t.Fatalf("SpeedMix duration = %v, want ~0.5s", d)
+	}
+}
+
 // TestFacadeAudioSubclipOpenEnd: (*Audio).Subclip with only a start trims to the
 // end of the audio; an explicit end matches. This proves the variadic audio
 // facade resolves the open end against the source duration like video.

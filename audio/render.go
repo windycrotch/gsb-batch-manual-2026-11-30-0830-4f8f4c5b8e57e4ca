@@ -3,6 +3,7 @@ package audio
 import (
 	"context"
 	"errors"
+	"os"
 
 	audioio "github.com/mowshon/moviego/v2/audio/io"
 	"github.com/mowshon/moviego/v2/clip"
@@ -16,8 +17,8 @@ const renderChunkFrames = 1 << 16
 // RenderToTemp renders root over [0, dur) and encodes it to out with codec. The
 // output timeline (dur, from the caller — normally the video duration) is
 // authoritative: the audio is trimmed or zero-padded to exactly dur so it stays
-// in sync with the video. A non-positive dur or a root with no channels is an
-// error.
+// in sync with the video. A non-positive or unknown/infinite dur, or a root with
+// no channels, is an error.
 //
 // The render samples root from time 0, so root.Start() (composition placement)
 // is NOT applied here — a sidecar attached with a non-zero Start plays from 0,
@@ -25,10 +26,19 @@ const renderChunkFrames = 1 << 16
 // placement only matters inside a composite; to honor a start offset, wrap the
 // clip in a Mix (which gates each child to its [start, end) window) before
 // rendering.
+//
+// On any failure the partial output is removed, so a cancelled or failed render
+// never leaves a playable (truncated) file behind at out.
 func RenderToTemp(ctx context.Context, root AudioClip, out, codec, bitrate string, dur clip.Time) error {
 	sr, ch := root.SampleRate(), root.Channels()
 	if sr <= 0 || ch <= 0 {
 		return clip.Wrap("render audio", clip.ErrNoRate)
+	}
+	if !clip.Finite(dur) {
+		// An unknown/unbounded timeline cannot be rendered to a fixed-length file;
+		// refuse rather than guess a length (e.g. a mix with an unknown-duration
+		// child reports Infinite here).
+		return clip.Wrap("render audio", clip.ErrNoDuration)
 	}
 	if dur <= 0 {
 		return clip.Wrap("render audio", clip.ErrNoDuration)
@@ -45,6 +55,7 @@ func RenderToTemp(ctx context.Context, root AudioClip, out, codec, bitrate strin
 		Bitrate:    bitrate,
 	})
 	if err != nil {
+		_ = os.Remove(out)
 		return err
 	}
 
@@ -73,5 +84,11 @@ func RenderToTemp(ctx context.Context, root AudioClip, out, codec, bitrate strin
 	// Join both errors: when a write fails on a broken pipe, Close carries the
 	// FFmpeg stderr tail that explains why (mirroring the video export).
 	closeErr := enc.Close()
-	return errors.Join(runErr, closeErr)
+	if joined := errors.Join(runErr, closeErr); joined != nil {
+		// Drop the truncated file: a half-written m4a/wav must not survive as a
+		// seemingly valid, shorter asset.
+		_ = os.Remove(out)
+		return joined
+	}
+	return nil
 }

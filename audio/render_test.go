@@ -90,3 +90,119 @@ func fileSize(t *testing.T, path string) int64 {
 	}
 	return fi.Size()
 }
+
+// TestRenderUnknownDurationErrors: an export against an unknown/infinite target
+// duration must fail with ErrNoDuration before an encoder is ever started, and
+// leave no file behind rather than guessing a length. This path is FFmpeg-free
+// (the check precedes OpenEncoder), so it runs without a toolchain.
+func TestRenderUnknownDurationErrors(t *testing.T) {
+	// A source with no known duration, and a SpeedMix that therefore stays
+	// unknown as well.
+	src := newFake(48000, 2, 0, func(int) float32 { return 0 })
+	mix, err := audio.SpeedMix(1.5, src)
+	if err != nil {
+		t.Fatalf("SpeedMix: %v", err)
+	}
+	if d := mix.Duration(); clip.Finite(d) {
+		t.Fatalf("setup: mix duration = %v, want Infinite", d)
+	}
+	out := filepath.Join(t.TempDir(), "never.wav")
+	if err := audio.RenderToTemp(context.Background(), mix, out, "pcm_s16le", "", clip.Infinite); !errors.Is(err, clip.ErrNoDuration) {
+		t.Fatalf("render with Infinite dur = %v, want ErrNoDuration", err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("failed render left a file at %s (stat err = %v)", out, err)
+	}
+
+	// The same rejection applies to a plain unknown-duration root.
+	out2 := filepath.Join(t.TempDir(), "never2.wav")
+	if err := audio.RenderToTemp(context.Background(), src, out2, "pcm_s16le", "", clip.Infinite); !errors.Is(err, clip.ErrNoDuration) {
+		t.Fatalf("plain root render = %v, want ErrNoDuration", err)
+	}
+	if _, err := os.Stat(out2); !os.IsNotExist(err) {
+		t.Fatalf("failed render left a file at %s", out2)
+	}
+}
+
+// wavFrameCount derives the exact PCM frame count of an ffmpeg-produced
+// pcm_s16le WAV by walking its RIFF chunks. A fixed 44-byte header cannot be
+// assumed: ffmpeg may insert LIST/INFO (or other) chunks before "data", and
+// chunks are padded to an even byte count.
+func wavFrameCount(t *testing.T, path string, channels int) int {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read wav %s: %v", path, err)
+	}
+	if len(b) < 12 || string(b[0:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
+		t.Fatalf("%s is not a RIFF/WAVE file", path)
+	}
+	pos := 12
+	for pos+8 <= len(b) {
+		id := string(b[pos : pos+4])
+		sz := int(b[pos+4]) | int(b[pos+5])<<8 | int(b[pos+6])<<16 | int(b[pos+7])<<24
+		body := pos + 8
+		if id == "data" {
+			return sz / (2 * channels)
+		}
+		// Chunk bodies are word-aligned; pad an odd size to the next even byte.
+		pos = body + sz + (sz & 1)
+	}
+	t.Fatalf("no data chunk in %s", path)
+	return 0
+}
+
+// TestRenderSpeedMixExactFrames verifies the export alignment guarantee: the
+// rendered file contains exactly SampleIndex(targetDur, rate) sample frames, so
+// the audio is strictly the length of the video timeline it accompanies — no
+// padding frame, no dropped frame. A non-round target duration and a fractional
+// speed factor make an off-by-one observable.
+func TestRenderSpeedMixExactFrames(t *testing.T) {
+	if !genmedia.Available() {
+		t.Skip("ffmpeg not available")
+	}
+	a := newFake(24000, 1, 2*time.Second, func(i int) float32 { return float32(i%97) * 0.005 })
+	b := newFake(48000, 2, time.Second, func(i int) float32 { return float32(i%53) * 0.007 }).
+		WithStart(500 * time.Millisecond).(audio.AudioClip)
+	root, err := audio.SpeedMix(1.25, a, b) // rate 48000, stereo
+	if err != nil {
+		t.Fatalf("SpeedMix: %v", err)
+	}
+	const rate, ch = 48000, 2
+	target := 1234567 * time.Microsecond // deliberately not a whole number of frames
+	wantFrames := clip.SampleIndex(target, rate)
+
+	out := filepath.Join(t.TempDir(), "exact.wav")
+	if err := audio.RenderToTemp(context.Background(), root, out, "pcm_s16le", "", target); err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	if got := wavFrameCount(t, out, ch); got != wantFrames {
+		t.Fatalf("rendered frames = %d, want %d (target %v @ %d Hz)", got, wantFrames, target, rate)
+	}
+}
+
+// TestRenderSpeedMixCancelCleansUp: a cancellation mid-render must abort with a
+// context error and remove the partial output, so no playable half-file remains.
+func TestRenderSpeedMixCancelCleansUp(t *testing.T) {
+	if !genmedia.Available() {
+		t.Skip("ffmpeg not available")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	child := &cancelOnPull{
+		fakeClip: newFake(48000, 2, 60*time.Second, func(i int) float32 {
+			return float32(math.Sin(float64(i)*0.1)) * 0.5
+		}),
+		cancel: cancel,
+	}
+	root, err := audio.SpeedMix(1.5, child)
+	if err != nil {
+		t.Fatalf("SpeedMix: %v", err)
+	}
+	out := filepath.Join(t.TempDir(), "cancel.wav")
+	if err := audio.RenderToTemp(ctx, root, out, "pcm_s16le", "", 60*time.Second); !errors.Is(err, context.Canceled) {
+		t.Fatalf("render on cancel = %v, want context.Canceled", err)
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("cancelled render left a partial, playable file at %s", out)
+	}
+}

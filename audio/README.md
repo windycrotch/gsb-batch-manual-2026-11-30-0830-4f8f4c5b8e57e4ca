@@ -94,7 +94,30 @@ slow := audio.Speed(src, 0.5) // half speed, double duration
 
 Output time `t` reads source time `t * factor`. Samples are linearly
 interpolated between adjacent source frames; the sample rate is unchanged.
-A factor ≤ 0 is rejected and `inner` is returned unchanged.
+A factor ≤ 0 is rejected and `inner` is returned unchanged. For the rejection
+as a recognizable error, call `SpeedE(inner, factor)` (the facade does this
+for `(*Audio).Speed`).
+
+#### `SpeedMix(factor, children...)` — mix first, then one global speed warp
+
+```go
+mixed, err := audio.SpeedMix(1.5, voice, music) // (AudioClip, error)
+```
+
+Fuses the two-step `audio.Speed(audio.Mix(children...), factor)` into one node
+with an explicit, order-locked contract: the children are summed over their
+time windows **first**, and the whole sum is time-scaled **after** (each child
+is never warped individually). It is sample-identical to the separate
+`Speed(Mix(...))` composition.
+
+- A non-positive factor returns a wrapped `ErrInvalidSpeed` (and a nil clip),
+  never the original clips passed through unchanged.
+- If any child's end is unknown the mix duration stays **unknown** rather than
+  being guessed; an export against it fails with `clip.ErrNoDuration`.
+- Every output frame's source position is a pure function of its absolute frame
+  index (`srcPos = frame * factor`), so pulling the timeline in arbitrary chunks
+  concatenates back to the single whole-pull result — no seam, duplicate, or
+  skipped sample, including across a `Loop` boundary.
 
 #### `Loop(inner, n)` — repeat
 
@@ -265,21 +288,42 @@ err := audio.RenderToTemp(ctx, root, "/tmp/audio.m4a", "aac", "192k", videoDur)
 
 Renders `root` from time 0 over `[0, dur)` to the given file. The output is
 trimmed or zero-padded to exactly `dur` so it stays in sync with the video
-track. The render uses 65 536-frame chunks (~1.5 s at 44.1 kHz).
+track, and the encoded file holds exactly `SampleIndex(dur, rate)` sample
+frames. The render uses 65 536-frame chunks (~1.5 s at 44.1 kHz).
+
+An unknown/infinite `dur` (or a non-positive one) is rejected with
+`clip.ErrNoDuration` before any encoder starts — a mix with an unknown-duration
+child cannot be exported to a fixed-length file and is never guessed. On any
+error (including a mid-render cancellation) the partial output file is removed,
+so no truncated, playable asset is left behind.
 
 ---
 
 ## Thread safety
 
-A single `AudioClip` node instance is **not** safe for concurrent `SamplesInto`
-calls. Nodes that own mutable scratch buffers (`AudioMixNode`, `shiftNode`,
-`speedNode`, `loopNode`, `reverseNode`, `remapNode`) reuse those buffers
-across calls.
+`AudioMixNode` and `speedMixNode` ARE safe for concurrent `SamplesInto` calls:
+each serializes pulls on an internal mutex, so two goroutines pulling one mixer
+never interleave the shared scratch (no data race, no sample cross-talk). The
+remaining transform nodes that own mutable scratch (`shiftNode`, `speedNode`,
+`loopNode`, `reverseNode`, `remapNode`) reuse those buffers across calls and are
+single-goroutine each.
 
-The design relies on each `With*` mutator returning a new node with its own
-scratch, and on each branch of the graph having its own node instance. The
-audio render drives the graph from a single goroutine, so this constraint is
-met automatically in normal use.
+In every case the design also relies on each `With*` mutator returning a new
+node with its own scratch (and its own mutex), and on each branch of the graph
+having its own node instance. Two `With*` variants of the same node therefore
+have independent pull state and can be pulled concurrently without blocking or
+corrupting one another. The audio render still drives the graph from a single
+goroutine, which satisfies the per-node constraint automatically.
+
+## Cancellation and subprocess cleanup
+
+A decoder owns one FFmpeg subprocess bound to the pull's context. Canceling that
+context while a read is blocked unblocks the read with a wrapped context error
+and calls `stopProc` (kill + reap); `Close` is idempotent and leaves `proc` nil,
+after which reads return `clip.ErrClosed`. The render installs a `Reaper` that
+closes every decoder — including transient ones buried in a mix graph — and
+`RenderToTemp` removes a partial output on any failure, so a canceled export
+leaves neither a stray process nor a playable half-file.
 
 ---
 

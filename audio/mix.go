@@ -3,6 +3,7 @@ package audio
 import (
 	"context"
 	"math"
+	"sync"
 	"time"
 
 	"github.com/mowshon/moviego/v2/clip"
@@ -15,10 +16,13 @@ import (
 // are left un-clamped here — clamping happens once, at the quantization output
 // boundary (the encoder).
 //
-// SamplesInto reuses a per-node scratch buffer, so a single node is NOT safe for
-// concurrent SamplesInto calls; the audio render drives one mixer from one
-// goroutine. Each With* variant gets its own scratch, and a nested mixer child
-// has its own, so the single-goroutine constraint is per node, not global.
+// SamplesInto serializes concurrent pulls on the node's mutex: the per-node
+// scratch is reused across the children of one pull, so two pulls on the same
+// node never interleave their scratch frames (no data race, no sample
+// cross-talk). Each With* variant is a separate value carrying its own scratch
+// AND its own mutex, so independent variants never block or corrupt one another;
+// a nested mixer child has its own lock as well, and locks follow the call tree
+// (outer mixer before inner node), which is a fixed order and cannot deadlock.
 type AudioMixNode struct {
 	children   []AudioClip
 	sampleRate int
@@ -27,7 +31,21 @@ type AudioMixNode struct {
 	hasDur     bool
 	start      clip.Time
 
-	scratch *clip.AudioBuffer // reused per-child pull buffer (single-render use)
+	// state holds the mutable per-pull resources behind a pointer so a With*
+	// value copy shares the immutable graph but gets a fresh state, without
+	// copying a lock (which go vet rejects).
+	state *mixPullState
+}
+
+// mixPullState is one mixer instance's reusable pull scratch and the lock that
+// guards it. A fresh value is allocated for every node and every With* variant.
+type mixPullState struct {
+	mu      sync.Mutex
+	scratch *clip.AudioBuffer // reused per-child pull buffer
+}
+
+func newMixPullState() *mixPullState {
+	return &mixPullState{scratch: &clip.AudioBuffer{}}
 }
 
 // Mix builds a mixer from children. The output rate/channels are the max across
@@ -35,7 +53,7 @@ type AudioMixNode struct {
 func Mix(children ...AudioClip) *AudioMixNode {
 	n := &AudioMixNode{
 		children: append([]AudioClip(nil), children...),
-		scratch:  &clip.AudioBuffer{},
+		state:    newMixPullState(),
 	}
 	for _, c := range children {
 		if r := c.SampleRate(); r > n.sampleRate {
@@ -78,14 +96,14 @@ func (n *AudioMixNode) End() clip.Time { return clip.EndOr(n.start, n.dur, n.has
 func (n *AudioMixNode) WithStart(t clip.Time) clip.Clip {
 	c := *n
 	c.start = t
-	c.scratch = &clip.AudioBuffer{}
+	c.state = newMixPullState()
 	return &c
 }
 
 func (n *AudioMixNode) WithDuration(d clip.Time) clip.Clip {
 	c := *n
 	c.dur, c.hasDur = d, true
-	c.scratch = &clip.AudioBuffer{}
+	c.state = newMixPullState()
 	return &c
 }
 
@@ -96,7 +114,7 @@ func (n *AudioMixNode) WithEnd(end clip.Time, changeDuration bool) clip.Clip {
 	} else if c.hasDur {
 		c.start = end - c.dur
 	}
-	c.scratch = &clip.AudioBuffer{}
+	c.state = newMixPullState()
 	return &c
 }
 
@@ -107,11 +125,16 @@ func (n *AudioMixNode) Channels() int   { return n.channels }
 
 // SamplesInto sums every active child into dst. dst is zeroed, then each child
 // is pulled at its own rate and added within its [start, end) window, with
-// channel up-mixing for mono sources.
+// channel up-mixing for mono sources. Concurrent calls on one node serialize on
+// the node's mutex so the shared scratch can never interleave two pulls' source
+// frames.
 func (n *AudioMixNode) SamplesInto(ctx context.Context, start clip.Time, count int, dst *clip.AudioBuffer) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	st := n.state
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	dst.Reset(count, n.channels)
 	clear(dst.Samples)
 	if count == 0 {
@@ -142,6 +165,7 @@ func (n *AudioMixNode) addChild(ctx context.Context, c AudioClip, start clip.Tim
 	local := start - cs
 	childRate := c.SampleRate()
 	childCh := c.Channels()
+	scratch := n.state.scratch
 
 	// Output-sample window that falls inside the child's [start, end).
 	lo := firstSampleAtOrAfter(cs-start, n.sampleRate)
@@ -159,10 +183,10 @@ func (n *AudioMixNode) addChild(ctx context.Context, c AudioClip, start clip.Tim
 		// 1:1 alignment: pull only the in-window run [lo, hi) so leading/trailing
 		// frames outside the child's window are never decoded. idxOf is offset by lo
 		// because scratch[0] corresponds to output frame lo.
-		if err := c.SamplesInto(ctx, local+clip.SampleTime(lo, n.sampleRate), hi-lo, n.scratch); err != nil {
+		if err := c.SamplesInto(ctx, local+clip.SampleTime(lo, n.sampleRate), hi-lo, scratch); err != nil {
 			return err
 		}
-		addWindow(dst, n.scratch, lo, hi, n.channels, childCh, func(j int) int { return j - lo })
+		addWindow(dst, scratch, lo, hi, n.channels, childCh, func(j int) int { return j - lo })
 		return nil
 	}
 
@@ -183,7 +207,7 @@ func (n *AudioMixNode) addChild(ctx context.Context, c AudioClip, start clip.Tim
 	if childCount < 1 {
 		childCount = 1
 	}
-	if err := c.SamplesInto(ctx, clip.SampleTime(childLo, childRate), childCount, n.scratch); err != nil {
+	if err := c.SamplesInto(ctx, clip.SampleTime(childLo, childRate), childCount, scratch); err != nil {
 		return err
 	}
 	// posOf returns the scratch-relative fractional child position for output
@@ -197,7 +221,7 @@ func (n *AudioMixNode) addChild(ctx context.Context, c AudioClip, start clip.Tim
 		whole := math.Floor(pos)
 		return int(whole), float32(pos - whole)
 	}
-	addWindowLerp(dst, n.scratch, lo, hi, n.channels, childCh, posOf)
+	addWindowLerp(dst, scratch, lo, hi, n.channels, childCh, posOf)
 	return nil
 }
 

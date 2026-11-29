@@ -47,6 +47,32 @@ func Mix(clips ...*Audio) *Audio {
 	return &Audio{inner: audio.Mix(inners...)}
 }
 
+// SpeedMix sums the clips over their shared timeline and then applies one global
+// time-scale factor to the whole mix: windows are summed first, the sum is
+// warped after (each input is not warped individually). factor > 1 shortens the
+// result, 0 < factor < 1 lengthens it. A non-positive factor yields a handle
+// carrying audio.ErrInvalidSpeed rather than passing the clips through
+// unchanged.
+func SpeedMix(factor float64, clips ...*Audio) *Audio {
+	inners := make([]audio.AudioClip, 0, len(clips))
+	for _, c := range clips {
+		if c == nil {
+			continue
+		}
+		if c.err != nil {
+			return &Audio{err: c.err}
+		}
+		if c.inner != nil {
+			inners = append(inners, c.inner)
+		}
+	}
+	mixed, err := audio.SpeedMix(factor, inners...)
+	if err != nil {
+		return &Audio{err: err}
+	}
+	return &Audio{inner: mixed}
+}
+
 // Volume scales the clip's amplitude by factor (0.5 = half, 2 = double).
 func (a *Audio) Volume(factor float64) *Audio {
 	if a.err != nil || a.inner == nil {

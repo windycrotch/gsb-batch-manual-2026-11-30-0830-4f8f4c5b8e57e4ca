@@ -167,8 +167,8 @@ func (n *shiftNode) SamplesInto(ctx context.Context, start clip.Time, count int,
 //
 // Only positive factors are meaningful: a zero or negative factor has no
 // monotonic output→source time map (and would yield an infinite or negative
-// duration), so it is rejected by returning inner unchanged. Callers that want a
-// surfaced error should validate before calling (the facade does).
+// duration), so it is rejected by returning inner unchanged. Callers that need
+// the rejection as a recognizable error should call SpeedE (the facade does).
 func Speed(inner AudioClip, factor float64) AudioClip {
 	if factor <= 0 {
 		return inner
