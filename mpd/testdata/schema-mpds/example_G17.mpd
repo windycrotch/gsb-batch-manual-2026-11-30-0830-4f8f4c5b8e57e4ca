@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="urn:mpeg:dash:schema:mpd:2011 DASH-MPD.xsd" profiles="urn:mpeg:dash:profile:isoff-live:2011" type="dynamic" availabilityStartTime="2018-12-20T06:04:22Z" publishTime="2018-12-20T06:04:22Z" mediaPresentationDuration="PT4M9.708S" minimumUpdatePeriod="PT2S" minBufferTime="PT4S">
+  <Period id="1" start="PT0S">
+    <AdaptationSet id="1" segmentAlignment="true" mimeType="video/mp4" codecs="hev1.1.6.L120.90" startWithSAP="1">
+      <SegmentTemplate media="video_$Number$.mp4" initialization="video.mp4" timescale="5994">
+        <SegmentTimeline>
+          <S t="0" d="12000" r="154"></S>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="1" bandwidth="3732256" width="1920" height="1080"></Representation>
+    </AdaptationSet>
+    <AdaptationSet id="2" segmentAlignment="true" mimeType="audio/mp4" codecs="mp4a.40.2,mp4a.40.2,mp4a.40.2" startWithSAP="1">
+      <EssentialProperty schemeIdUri="urn:mpeg:dash:preselection:2016"></EssentialProperty>
+      <ContentComponent id="3">
+        <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"></Role>
+      </ContentComponent>
+      <ContentComponent id="4" lang="en">
+        <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"></Role>
+      </ContentComponent>
+      <ContentComponent id="5" lang="es">
+        <Role schemeIdUri="urn:mpeg:dash:role:2011" value="dub"></Role>
+      </ContentComponent>
+      <SegmentTemplate media="audio0_$Number$.mp4" initialization="audio0.mp4" timescale="48000">
+        <SegmentTimeline>
+          <S t="0" d="90112" r="133"></S>
+        </SegmentTimeline>
+      </SegmentTemplate>
+      <Representation id="2" bandwidth="132669" audioSamplingRate="48000"></Representation>
+    </AdaptationSet>
+    <Preselection id="1" preselectionComponents="3 4" lang="en" tag="1">
+      <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"></Role>
+      <AudioChannelConfiguration schemeIdUri="urn:mpeg:mpegB:cicp:ChannelConfiguration" value="2"></AudioChannelConfiguration>
+      <Label id="1">Main English</Label>
+    </Preselection>
+    <Preselection id="2" preselectionComponents="3 5" lang="es" tag="2">
+      <Role schemeIdUri="urn:mpeg:dash:role:2011" value="dub"></Role>
+      <AudioChannelConfiguration schemeIdUri="urn:mpeg:mpegB:cicp:ChannelConfiguration" value="2"></AudioChannelConfiguration>
+      <Label id="1">Main Spanish</Label>
+    </Preselection>
+  </Period>
+</MPD>

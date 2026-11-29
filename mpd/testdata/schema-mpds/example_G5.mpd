@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="urn:mpeg:dash:schema:mpd:2011 DASH-MPD.xsd" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" mediaPresentationDuration="PT54M16S" minBufferTime="PT1.2S">
+  <BaseURL>http://cdn1.example.com/</BaseURL>
+  <BaseURL>http://cdn2.example.com/</BaseURL>
+  <Period>
+    <AdaptationSet lang="en" minBandwidth="512000" maxBandwidth="1024000" subsegmentAlignment="true" subsegmentStartsWithSAP="2" width="640" height="480" frameRate="30">
+      <Representation id="tag5" bandwidth="512000" mimeType="video/mp4" codecs="avc1.4D401E,mp4a.40">
+        <BaseURL>video-512k.mp4</BaseURL>
+        <SegmentBase indexRange="0-4332"></SegmentBase>
+      </Representation>
+      <Representation id="tag6" bandwidth="768000" dependencyId="tag5" mimeType="video/mp4" codecs="avc2.56401E">
+        <BaseURL>video-768k.mp4</BaseURL>
+        <SegmentBase indexRange="0-3752"></SegmentBase>
+      </Representation>
+      <Representation id="tag7" bandwidth="1024000" dependencyId="tag5 tag6" mimeType="video/mp4" codecs="avc2.56401E">
+        <BaseURL>video-1024k.mp4</BaseURL>
+        <SegmentBase indexRange="0-3752"></SegmentBase>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>

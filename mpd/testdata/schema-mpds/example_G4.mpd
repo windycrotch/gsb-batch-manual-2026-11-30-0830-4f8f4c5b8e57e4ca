@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="urn:mpeg:dash:schema:mpd:2011 DASH-MPD.xsd" profiles="urn:mpeg:dash:profile:isoff-main:2011" type="static" mediaPresentationDuration="PT54M16S" minBufferTime="PT10S">
+  <BaseURL>http://www.example.com/</BaseURL>
+  <Period start="PT0S" duration="PT33M20S">
+    <SegmentList>
+      <Initialization sourceURL="seg-m-init.mp4"></Initialization>
+    </SegmentList>
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.640828">
+      <Role schemeIdUri="urn:mpeg:dash:stereoid:2011" value="l1 r0"></Role>
+      <Representation id="C2" bandwidth="128000">
+        <SegmentList duration="10">
+          <SegmentURL media="seg-m1-C2view-1.mp4"></SegmentURL>
+          <SegmentURL media="seg-m1-C2view-2.mp4"></SegmentURL>
+          <SegmentURL media="seg-m1-C2view-3.mp4"></SegmentURL>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.640828">
+      <Representation id="C2" bandwidth="128000">
+        <SegmentList duration="10">
+          <SegmentURL media="seg-m1-C2view-1.mp4"></SegmentURL>
+          <SegmentURL media="seg-m1-C2view-2.mp4"></SegmentURL>
+          <SegmentURL media="seg-m1-C2view-3.mp4"></SegmentURL>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="video/mp4" codecs="mvc1.760028">
+      <Role schemeIdUri="urn:mpeg:dash:stereoid:2011" value="l0"></Role>
+      <Representation id="C1" bandwidth="192000" dependencyId="C2">
+        <SegmentList duration="10">
+          <SegmentURL media="seg-m1-C1view-1.mp4"></SegmentURL>
+          <SegmentURL media="seg-m1-C1view-2.mp4"></SegmentURL>
+          <SegmentURL media="seg-m1-C1view-3.mp4"></SegmentURL>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="video/mp4" codecs="mvc1.760028">
+      <Role schemeIdUri="urn:mpeg:dash:stereoid:2011" value="r1"></Role>
+      <Representation id="C3" bandwidth="192000" dependencyId="C2">
+        <SegmentList duration="10">
+          <SegmentURL media="seg-m1-C3view-1.mp4"></SegmentURL>
+          <SegmentURL media="seg-m1-C3view-2.mp4"></SegmentURL>
+          <SegmentURL media="seg-m1-C3view-3.mp4"></SegmentURL>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+  <Period duration="PT20M56S">
+    <SegmentList>
+      <Initialization sourceURL="seg-m-init-2.mp4"></Initialization>
+    </SegmentList>
+    <AdaptationSet mimeType="video/mp4" codecs="avc1.640828">
+      <Role schemeIdUri="urn:mpeg:dash:stereoid:2011" value="r0"></Role>
+      <Representation id="C2" bandwidth="128000">
+        <SegmentList duration="10">
+          <SegmentURL media="seg-m1-C2view-201.mp4"></SegmentURL>
+          <SegmentURL media="seg-m1-C2view-202.mp4"></SegmentURL>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="video/mp4" codecs="mvc1.760028">
+      <Role schemeIdUri="urn:mpeg:dash:stereoid:2011" value="l0"></Role>
+      <Representation id="C1" bandwidth="192000" dependencyId="C2">
+        <SegmentList duration="10">
+          <SegmentURL media="seg-m1-C1view-201.mp4"></SegmentURL>
+          <SegmentURL media="seg-m1-C1view-202.mp4"></SegmentURL>
+        </SegmentList>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
