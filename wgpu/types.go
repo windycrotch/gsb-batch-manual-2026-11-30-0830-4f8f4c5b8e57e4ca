@@ -1,6 +1,9 @@
 package wgpu
 
-import "unsafe"
+import (
+	"sync"
+	"unsafe"
+)
 
 // ptrFromUintptr converts a uintptr to unsafe.Pointer without triggering go vet
 // "possible misuse of unsafe.Pointer" warnings. This is the standard idiom for
@@ -84,19 +87,45 @@ type ComputePipeline struct{ handle uintptr }
 
 // CommandEncoder records GPU commands into a [CommandBuffer].
 // Create with [Device.CreateCommandEncoder], finalize with [CommandEncoder.Finish].
-type CommandEncoder struct{ handle uintptr }
+//
+// Lifecycle: a fresh encoder is in the recording state. After a successful
+// Finish it rejects every further recording call; after a failed Finish it is
+// permanently invalid (create a new encoder). All methods are safe for
+// concurrent use, but only one goroutine can successfully finish or begin a
+// pass at a time.
+type CommandEncoder struct {
+	handle   uintptr
+	mu       sync.Mutex
+	state    uint8 // encRecording / encFinished / encInvalid / encReleased
+	openPass bool
+}
 
 // CommandBuffer holds encoded GPU commands ready for submission via [Queue.Submit].
 // Obtained from [CommandEncoder.Finish], release with [CommandBuffer.Release].
-type CommandBuffer struct{ handle uintptr }
+type CommandBuffer struct {
+	handle uintptr
+	mu     sync.Mutex
+}
 
 // RenderPassEncoder records draw commands within a render pass.
 // Begin with [CommandEncoder.BeginRenderPass], end with [RenderPassEncoder.End].
-type RenderPassEncoder struct{ handle uintptr }
+// Recording methods return an error once the pass has ended or been released.
+type RenderPassEncoder struct {
+	handle uintptr
+	mu     sync.Mutex
+	state  uint8 // passRecording / passEnded
+	enc    *CommandEncoder
+}
 
 // ComputePassEncoder records dispatch commands within a compute pass.
 // Begin with [CommandEncoder.BeginComputePass], end with [ComputePassEncoder.End].
-type ComputePassEncoder struct{ handle uintptr }
+// Recording methods return an error once the pass has ended or been released.
+type ComputePassEncoder struct {
+	handle uintptr
+	mu     sync.Mutex
+	state  uint8 // passRecording / passEnded
+	enc    *CommandEncoder
+}
 
 // Surface represents a platform window surface for presenting rendered frames.
 // Create with platform-specific CreateSurface, release with [Surface.Release].

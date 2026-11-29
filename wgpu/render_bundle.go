@@ -252,15 +252,30 @@ func (rb *RenderBundle) Handle() uintptr { return rb.handle }
 
 // ExecuteBundles executes pre-recorded render bundles in the render pass.
 // This is useful for replaying static geometry without re-recording commands.
-func (rpe *RenderPassEncoder) ExecuteBundles(bundles []*RenderBundle) {
-	mustInit()
-	if rpe == nil || rpe.handle == 0 || len(bundles) == 0 {
-		return
+// It returns an error when the pass has ended, been released, or no bundles
+// are provided.
+func (rpe *RenderPassEncoder) ExecuteBundles(bundles []*RenderBundle) error {
+	if err := checkInit(); err != nil {
+		return err
+	}
+	const op = "RenderPassEncoder.ExecuteBundles"
+	if rpe == nil {
+		return lifecycleError(op, "pass is nil")
+	}
+	if err := passCheckRecordable(&rpe.mu, rpe.state, rpe.handle, op); err != nil {
+		return err
+	}
+	defer rpe.mu.Unlock()
+	if len(bundles) == 0 {
+		return lifecycleError(op, "no render bundles provided")
 	}
 
 	// Convert to handles
 	handles := make([]uintptr, len(bundles))
 	for i, b := range bundles {
+		if b == nil || b.handle == 0 {
+			return lifecycleError(op, "render bundle is nil or released")
+		}
 		handles[i] = b.handle
 	}
 
@@ -269,4 +284,5 @@ func (rpe *RenderPassEncoder) ExecuteBundles(bundles []*RenderBundle) {
 		uintptr(len(handles)),
 		uintptr(unsafe.Pointer(&handles[0])),
 	)
+	return nil
 }

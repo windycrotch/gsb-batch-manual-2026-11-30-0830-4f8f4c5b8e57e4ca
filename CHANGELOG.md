@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- **Explicit lifecycle state machine for command encoding.** Recording
+  methods on `CommandEncoder`, `RenderPassEncoder` and `ComputePassEncoder`
+  now return an identifiable `*WGPUError` (validation type) instead of
+  silently ignoring illegal calls:
+  - Re-ending a pass, recording after `End`, or using a released pass returns
+    an error. A pass stays recordable until it ends.
+  - Beginning a pass on an encoder that is finished, invalid, released, or
+    already running a pass returns an error; only one pass is active at a
+    time and only one goroutine can win a concurrent begin/finish/end race.
+  - After a successful `Finish` the encoder rejects every further recording
+    call and new pass. A failed `Finish` moves the encoder to a permanent
+    invalid state (create a new encoder to recover) and never returns a
+    half-finished command buffer.
+  - `Queue.Submit` now returns an error for nil, zero-handle or released
+    command buffers, and validates the whole batch before the native call so
+    an invalid buffer can never cause a partial submission.
+  - All `Release` methods are idempotent, panic-free and safe to call
+    concurrently; the native release function is invoked at most once.
+- Recording methods that previously returned nothing
+  (`SetPipeline`, `Draw`, `DispatchWorkgroups`, `End`, `CopyBufferToBuffer`,
+  `ClearBuffer`, debug markers, `ExecuteBundles`, ...) now return `error`.
+  Existing call sites that ignored the result still compile, but new code
+  should handle the returned error.
+
 ## v0.5.5 (2026-08-02)
 
 ### Changed
