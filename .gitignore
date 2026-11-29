@@ -1,0 +1,7 @@
+logs
+build/bin
+THIRD_PARTY_LICENSES
+
+# Wails v3 build artifacts
+.task
+*.syso
