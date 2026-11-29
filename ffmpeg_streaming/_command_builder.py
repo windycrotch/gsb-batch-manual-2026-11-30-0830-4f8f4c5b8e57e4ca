@@ -10,6 +10,7 @@ Build a command for the FFmpeg
 :email: contact@aminyazdanpanah.com
 :license: MIT, see LICENSE for more details.
 """
+import os
 import sys
 
 from ._utiles import cnv_options_to_args, get_path_info, clean_args
@@ -100,7 +101,7 @@ def _get_hls_stream(hls, rep, dirname, name):
         'hls_list_size':            HLS_LIST_SIZE,
         'hls_time':                 HLS_TIME,
         'hls_allow_cache':          HLS_ALLOW_CACHE,
-        'hls_segment_filename':     "{}/{}_{}p_%04d.{}".format(dirname, name, rep.size.height, _hls_seg_ext(hls)),
+        'hls_segment_filename':     os.path.join(dirname, "{}_{}p_%04d.{}".format(name, rep.size.height, _hls_seg_ext(hls))),
         'hls_fmp4_init_filename':   "{}_{}p_init.mp4".format(name, rep.size.height),
         's:v':                      rep.size,
         'b:v':                      rep.bitrate.calc_video()
@@ -110,7 +111,7 @@ def _get_hls_stream(hls, rep, dirname, name):
     args.update({'strict': '-2'})
     args.update(hls.options)
 
-    return cnv_options_to_args(args) + ["{}/{}_{}p.m3u8".format(dirname, name, str(rep.size.height))]
+    return cnv_options_to_args(args) + [os.path.join(dirname, "{}_{}p.m3u8".format(name, str(rep.size.height)))]
 
 
 def _hls(hls):
