@@ -1,0 +1,42 @@
+yt-tracks
+vendor/
+tmp/
+coverage.out
+.vscode
+/dist
+.env
+.envrc
+manpages/
+dist/
+logs.json
+todo.md
+*.debug.txt
+mock-ui.txt
+.idea/*
+
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+grpc_server/gen/
+
+# Virtual environments
+.venv
+.env
+browser.json
+gen/*
+!gen/stub.go
+!gen/genconnect/
+gen/genconnect/*
+!gen/genconnect/stub.go
+backend/binaries/python-*
+.vercel
+docs/.vercel
+.env*
+
+# Embedded Python backend assets (populated by scripts/build-backends.sh)
+internal/backend/binaries/*/*
+!internal/backend/binaries/*/.gitkeep

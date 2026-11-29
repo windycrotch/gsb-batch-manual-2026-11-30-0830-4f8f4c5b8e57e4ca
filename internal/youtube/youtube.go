@@ -1,0 +1,376 @@
+package youtube
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/ebitengine/oto/v3"
+	"github.com/kumneger0/yt-tracks/internal/command"
+	"github.com/kumneger0/yt-tracks/internal/config"
+	"github.com/kumneger0/yt-tracks/internal/cookie"
+	"github.com/kumneger0/yt-tracks/internal/types"
+	"github.com/smallnest/ringbuffer"
+)
+
+var otoContext *oto.Context
+var once sync.Once
+
+func getOtoContext() (*oto.Context, chan struct{}, error) {
+	var readyChan chan struct{}
+	var ctxErr error
+	once.Do(func() {
+		ctx, ready, err := oto.NewContext(&oto.NewContextOptions{
+			SampleRate:   44100,
+			ChannelCount: 2,
+			BufferSize:   0,
+			Format:       oto.FormatSignedInt16LE,
+		})
+		readyChan = ready
+		ctxErr = err
+		otoContext = ctx
+	})
+	return otoContext, readyChan, ctxErr
+}
+
+type CoreDepsPath struct {
+	FFmpeg string
+	YtDlp  string
+}
+
+const StreamURLMaxAge = 20 * time.Minute
+
+// SearchAndDownloadMusic streams or downloads music for the given track.
+//
+//nolint:gocyclo
+func SearchAndDownloadMusic(
+	ctx context.Context,
+	track *types.PlaylistTrackObject,
+	coreDepsPath *CoreDepsPath,
+) tea.Cmd {
+	return func() tea.Msg {
+		if track == nil || track.Track == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		videoID := track.Track.VideoId
+		streamAndDuration := track.StreamAndDuration
+
+		if coreDepsPath == nil {
+			return types.SearchAndDownloadMusicMsg{
+				Player:  nil,
+				VideoID: videoID,
+				Err:     errors.New("failed to find necessary dependencies"),
+			}
+		}
+
+		var streamURL *types.StreamAndDuration
+		if streamAndDuration != nil && streamAndDuration.IsFresh(StreamURLMaxAge) {
+			streamURL = streamAndDuration
+		} else {
+			result, err := GetStreamURLAndDuration(ctx, videoID, coreDepsPath.YtDlp)
+			if err != nil || result == nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				if err != nil {
+					slog.Error(err.Error())
+				}
+				return types.SearchAndDownloadMusicMsg{Player: nil, VideoID: videoID, Err: err}
+			}
+			streamURL = result
+		}
+		track.StreamAndDuration = nil
+
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		appConfig := config.GetConfig()
+		logPath := os.TempDir()
+		if appConfig != nil && appConfig.DebugDir != nil {
+			logPath = *appConfig.DebugDir
+		}
+		ffStderr, err := os.Create(filepath.Join(logPath, "ffstderr.log"))
+		if err != nil {
+			slog.Error(err.Error())
+			return types.SearchAndDownloadMusicMsg{
+				Player:            nil,
+				VideoID:           videoID,
+				StreamAndDuration: streamURL,
+				Err:               err,
+			}
+		}
+
+		var headersBuf strings.Builder
+		if streamURL.HTTPHeaders != nil {
+			for k, v := range streamURL.HTTPHeaders {
+				fmt.Fprintf(&headersBuf, "%s: %s\r\n", k, v)
+			}
+		}
+
+		ffArgs := []string{
+			"-reconnect", "1",
+			"-reconnect_streamed", "1",
+			"-reconnect_delay_max", "5",
+			"-reconnect_on_network_error", "1",
+			"-reconnect_on_http_error", "1",
+		}
+		if h := headersBuf.String(); h != "" {
+			ffArgs = append(ffArgs, "-headers", h)
+		}
+		ffArgs = append(ffArgs,
+			"-i", streamURL.URL,
+			"-f", "s16le",
+			"-ac", "2",
+			"-ar", "44100",
+			"pipe:1",
+		)
+
+		ffmpegCmd, err := command.ExecCommand(ctx, coreDepsPath.FFmpeg, ffArgs...)
+
+		if err != nil {
+			_ = ffStderr.Close()
+			slog.Error(err.Error())
+			return types.SearchAndDownloadMusicMsg{
+				Player:            nil,
+				VideoID:           videoID,
+				StreamAndDuration: streamURL,
+				Err:               err,
+			}
+		}
+
+		pipeReader, pipeWriter := ringbuffer.New(1024 * 1024 * 5).Pipe()
+
+		ffmpegCmd.Stderr = ffStderr
+		ffmpegCmd.Stdout = pipeWriter
+
+		if err := ffmpegCmd.Start(); err != nil {
+			_ = pipeWriter.Close()
+			_ = pipeReader.Close()
+			if ffStderr != nil {
+				_ = ffStderr.Close()
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			return types.SearchAndDownloadMusicMsg{
+				Player:  nil,
+				VideoID: videoID,
+				Err:     err,
+			}
+		}
+
+		go func() {
+			err := ffmpegCmd.Wait()
+			if err != nil {
+				slog.Info("ffmpeg exited", "err", err)
+				_ = pipeWriter.CloseWithError(fmt.Errorf("ffmpeg: %w", err))
+			} else {
+				_ = pipeWriter.Close()
+			}
+		}()
+
+		otoCtx, ready, err := getOtoContext()
+		if err != nil {
+			if ffmpegCmd.Process != nil {
+				_ = command.KillProcess(ffmpegCmd.Process)
+			}
+			_ = pipeWriter.Close()
+			_ = pipeReader.Close()
+			if ffStderr != nil {
+				_ = ffStderr.Close()
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			return types.SearchAndDownloadMusicMsg{
+				Player:            nil,
+				StreamAndDuration: streamURL,
+				VideoID:           videoID,
+				Err:               err,
+			}
+		}
+		if ready != nil {
+			<-ready
+		}
+
+		if ctx.Err() != nil {
+			if ffmpegCmd.Process != nil {
+				_ = command.KillProcess(ffmpegCmd.Process)
+			}
+			_ = pipeWriter.Close()
+			_ = pipeReader.Close()
+			if ffStderr != nil {
+				_ = ffStderr.Close()
+			}
+			return nil
+		}
+
+		counter := &types.ByteCounterReader{
+			R: pipeReader,
+		}
+
+		player := otoCtx.NewPlayer(counter)
+		player.SetBufferSize(0)
+		player.Play()
+
+		var once sync.Once
+		cleanup := func() error {
+			var closeErr error
+			once.Do(func() {
+				if ffmpegCmd.Process != nil {
+					_ = command.KillProcess(ffmpegCmd.Process)
+				}
+				_ = pipeWriter.CloseWithError(fmt.Errorf("player closed"))
+				_ = pipeReader.Close()
+				if player != nil {
+					player.Pause()
+				}
+				if ffStderr != nil {
+					_ = ffStderr.Close()
+				}
+			})
+			return closeErr
+		}
+
+		return types.SearchAndDownloadMusicMsg{
+			Player: &types.Player{
+				OtoPlayer:         player,
+				ByteCounterReader: counter,
+				Close:             cleanup,
+			},
+			VideoID:           videoID,
+			StreamAndDuration: streamURL,
+			Err:               nil,
+		}
+	}
+}
+
+func isYtDlpVerboseEnabled() bool {
+	return os.Getenv("YT_TRACKS_YTDLP_VERBOSE") == "1"
+}
+
+func buildYtDlpArgs(videoID, cookiePath string, verbose bool) []string {
+	targetURL := "https://www.youtube.com/watch?v=" + videoID
+	args := []string{"-j", "--no-warnings"}
+	if verbose {
+		args = append(args, "-v")
+	}
+
+	if cookiePath != "" {
+		args = append(args, "--cookies", cookiePath)
+	}
+
+	args = append(args, "-f", "ba[acodec=opus][tbr<=300]/ba[tbr<=300]/ba/b", targetURL)
+	return args
+}
+
+func buildYtDlpFallbackArgs(videoID, cookiePath string) []string {
+	targetURL := "https://www.youtube.com/watch?v=" + videoID
+	fallbackArgs := []string{"--ignore-config", "-j", "--no-warnings", "-f", "ba[acodec=opus][tbr<=300]/ba[tbr<=300]/ba/b"}
+	if cookiePath != "" {
+		fallbackArgs = append(fallbackArgs, "--cookies", cookiePath)
+	}
+	fallbackArgs = append(fallbackArgs, targetURL)
+	return fallbackArgs
+}
+
+func GetStreamURLAndDuration(ctx context.Context, videoID string, ytdlpPath string) (*types.StreamAndDuration, error) {
+	timeoutCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	appConfig := config.GetConfig()
+	logPath := os.TempDir()
+	if appConfig != nil && appConfig.DebugDir != nil {
+		logPath = *appConfig.DebugDir
+	}
+	ytDlpError, err := os.Create(filepath.Join(logPath, "yt-dlp-error.log"))
+
+	if err != nil {
+		slog.Error(err.Error())
+	}
+
+	cookiePath := cookie.EnsureCookieFile()
+	args := buildYtDlpArgs(videoID, cookiePath, isYtDlpVerboseEnabled())
+
+	cmd, err := command.ExecCommand(timeoutCtx, ytdlpPath, args...)
+	if err != nil {
+		slog.Error(err.Error())
+		return nil, err
+	}
+	cmd.Stderr = ytDlpError
+	outBytes, err := cmd.Output()
+	if err != nil {
+		slog.Error(err.Error())
+		fallbackArgs := buildYtDlpFallbackArgs(videoID, cookiePath)
+		fallbackCtx, fallbackCancel := context.WithTimeout(ctx, 45*time.Second)
+		defer fallbackCancel()
+		cmd, err = command.ExecCommand(fallbackCtx, ytdlpPath, fallbackArgs...)
+		if err != nil {
+			slog.Error(err.Error())
+			return nil, err
+		}
+		cmd.Stderr = ytDlpError
+		outBytes, err = cmd.Output()
+		if err != nil {
+			slog.Error(err.Error())
+			return nil, fmt.Errorf("failed to fetch metadata using yt-dlp: %w", err)
+		}
+	}
+
+	var data struct {
+		URL         string            `json:"url"`
+		Duration    float64           `json:"duration"`
+		HTTPHeaders map[string]string `json:"http_headers"`
+	}
+	if err := json.Unmarshal(outBytes, &data); err != nil {
+		slog.Error(err.Error())
+		return nil, fmt.Errorf("failed to parse yt-dlp metadata: %w", err)
+	}
+
+	if data.URL == "" {
+		err := fmt.Errorf("empty stream url returned by yt-dlp for video: %s", videoID)
+		slog.Error(err.Error())
+		return nil, err
+	}
+
+	if data.HTTPHeaders == nil {
+		data.HTTPHeaders = make(map[string]string)
+	}
+	cookieHeader := ""
+	for key, value := range data.HTTPHeaders {
+		if strings.EqualFold(key, "Cookie") {
+			delete(data.HTTPHeaders, key)
+			if cookieHeader == "" && strings.TrimSpace(value) != "" {
+				cookieHeader = value
+			}
+		}
+	}
+	if cookieHeader == "" {
+		cookieHeader = cookie.GetCookieHeader()
+	}
+	if cookieHeader != "" {
+		data.HTTPHeaders["Cookie"] = cookieHeader
+	}
+
+	durationInSeconds := int64(data.Duration)
+	return &types.StreamAndDuration{
+		URL:         data.URL,
+		Duration:    strconv.FormatInt(durationInSeconds, 10),
+		HTTPHeaders: data.HTTPHeaders,
+		FetchedAt:   time.Now(),
+	}, nil
+}
