@@ -1,0 +1,1466 @@
+//! Command-line interface: replay inspection, integrity checks, and
+//! frame/video rendering.
+
+mod manifest;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use rhythia_formats::{map::Map, rhr::Replay};
+use rhythia_sim::integrity;
+use serde::Deserialize;
+
+#[derive(Parser)]
+#[command(
+    // The binary is rhythr-cli; the old name here was the render crate's and
+    // put a name in --version and --help that exists nowhere else.
+    name = "rhythr-cli",
+    version,
+    about = "Rhythia replay renderer (read-only)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// The options `video` and `autoplay` share: everything about the map,
+/// the output file and the encoding.
+#[derive(clap::Args)]
+struct VideoCommon {
+    /// Map file: .rhm, .sspm or the game's cache .json; for a replay of
+    /// the free client its .phxm export, its map folder or objects.phxmo.
+    #[arg(long)]
+    map: PathBuf,
+    /// Output MP4 path.
+    #[arg(long, short)]
+    out: PathBuf,
+    /// Audio track to mux (ms/mp3); omit for silent or when the .rhm
+    /// carries embedded audio.
+    #[arg(long)]
+    audio: Option<PathBuf>,
+    /// Mux --audio at its own rate instead of rate-shifting it with the
+    /// run's speed mod. Use it when the track is a replacement
+    /// soundtrack rather than the map's song.
+    #[arg(long)]
+    audio_own_speed: bool,
+    /// Which hit sound plays: "default", one of the game's packs
+    /// (bass, creamy, pick, vulnus), or a path to an audio file.
+    #[arg(long, default_value = "default")]
+    hitsound: String,
+    /// What a speed mod does to the song's pitch: auto follows the
+    /// replay (its recorded Pitch Lock toggle on new files, pitched on
+    /// older ones), locked keeps the pitch, pitched shifts it with the
+    /// speed.
+    #[arg(long, default_value = "auto", value_parser = ["auto", "locked", "pitched"])]
+    pitch: String,
+    /// Clip start (ms or mm:ss); default 0.
+    #[arg(long)]
+    start: Option<String>,
+    /// Clip end (ms or mm:ss); default the replay's end (or fail time).
+    #[arg(long)]
+    end: Option<String>,
+    /// Frames per second (24-240).
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(24..=240))]
+    fps: u32,
+    /// How fast the video plays the run back (0.1-4.0). 0.25 is slow
+    /// motion over four times the length; the run's own speed mod is a
+    /// separate thing and is always applied on top of this.
+    #[arg(long, default_value_t = 1.0)]
+    speed: f64,
+    /// Aim for a file of about this many MB instead of a quality level.
+    /// Single-pass, so it lands near the target rather than exactly on
+    /// it; --quality is ignored when this is given.
+    #[arg(long)]
+    target_size_mb: Option<f64>,
+    /// Output width in pixels (320-7680).
+    #[arg(long, default_value_t = 1920, value_parser = clap::value_parser!(u32).range(320..=7680))]
+    width: u32,
+    /// Output height in pixels (240-4320).
+    #[arg(long, default_value_t = 1080, value_parser = clap::value_parser!(u32).range(240..=4320))]
+    height: u32,
+    /// Render quality 0-100, higher is better. Mapped onto whichever
+    /// encoder ends up being used; --crf overrides it with a raw CRF.
+    #[arg(long, default_value_t = rhythia_render::quality::DEFAULT)]
+    quality: u32,
+    /// Raw x264 CRF, for scripts written before --quality existed. Wins
+    /// over --quality when both are given.
+    #[arg(long)]
+    crf: Option<u32>,
+    /// Feed frames to ffmpeg over its stdin instead of a loopback
+    /// socket. The socket is the default and is probed before it is
+    /// used; this is the way out if it ever misbehaves.
+    #[arg(long)]
+    no_tcp_feed: bool,
+    /// Bytes handed to that socket per write; 0 = the whole frame at
+    /// once. The best value differs by platform.
+    #[arg(long, default_value_t = 256 * 1024)]
+    socket_chunk: usize,
+    /// Diagnostic: run everything but encode nothing and write no file,
+    /// so the reported feed time is the transport by itself.
+    #[arg(long)]
+    dry_run: bool,
+    /// Motion blur strength: 0 = off, 1 = light, 2 = strong (tmix).
+    #[arg(long, default_value_t = 0)]
+    motion_blur: u32,
+    /// Music volume in percent (0-150).
+    #[arg(long, default_value_t = 100)]
+    music_volume: u32,
+    /// Hit/miss-sound volume in percent (0 = off); needs --game-assets
+    /// for the game's extracted sound files.
+    #[arg(long, default_value_t = 0)]
+    hitsound_volume: u32,
+    /// x264 speed preset (ultrafast..placebo).
+    #[arg(long, default_value = "veryfast")]
+    preset: String,
+    /// Video encoder: auto probes the VAAPI hardware encoder and falls
+    /// back to software x264; force one with x264/vaapi.
+    #[arg(long, default_value = "auto")]
+    encoder: String,
+    /// ffmpeg executable (a path, or a bare name looked up on PATH).
+    /// Without it the CLI uses the copy next to itself, the one the
+    /// rhythr installer put next to the app, or the one on PATH.
+    #[arg(long)]
+    ffmpeg: Option<String>,
+    /// The player's config.json or exported .rhs skin.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Directory with the game's built-in assets to resolve built-in
+    /// skin references (see `frame --game-assets`).
+    #[arg(long)]
+    game_assets: Option<PathBuf>,
+    /// Ghost races: hide the score-lead widget (numbers + bar) and the
+    /// results delta graph.
+    #[arg(long)]
+    no_racing_delta: bool,
+    /// Custom playfield background: an image or a video file (videos
+    /// play muted and looped). Replaces the skin's background; the
+    /// results screen keeps its own look.
+    #[arg(long)]
+    background: Option<PathBuf>,
+    /// How much the custom background is darkened, 0-100 percent.
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(0..=100))]
+    background_dim: u32,
+    /// Zoom on the custom background, percent (100 = exactly covering
+    /// the frame).
+    #[arg(long, default_value_t = 100)]
+    background_zoom: u32,
+    /// Horizontal shift of the custom background in percent of the
+    /// frame width (positive = right); clamped so the frame stays
+    /// covered.
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    background_x: i32,
+    /// Vertical shift in percent of the frame height (positive =
+    /// down).
+    #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+    background_y: i32,
+    /// Video backgrounds: start (and loop) playback from this second.
+    #[arg(long, default_value_t = 0.0)]
+    background_start: f64,
+    /// Video backgrounds in clip renders (--start): "song" plays the
+    /// video as if it ran since 0:00 of the song, "clip" restarts it
+    /// at the clip start.
+    #[arg(long, default_value = "song", value_parser = ["song", "clip"])]
+    background_sync: String,
+}
+
+/// What `video` has and `autoplay` does not.
+struct VideoExtra {
+    ghost_replay: Option<PathBuf>,
+    results_secs: f64,
+    app_layout: bool,
+    app_layout_file: Option<PathBuf>,
+}
+
+/// Where the run comes from: a replay file, or the synthetic Autoplay run.
+enum RunSource {
+    Replay(PathBuf),
+    Autoplay(rhythia_render::autoplay::AutoplaySettings),
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Measure which way of handing frames to ffmpeg is fastest here, and
+    /// print what each one managed.
+    BenchTransport {
+        /// Output width to measure at; the best transport depends on it.
+        #[arg(long, default_value_t = 1920, value_parser = clap::value_parser!(u32).range(320..=7680))]
+        width: u32,
+        #[arg(long, default_value_t = 1080, value_parser = clap::value_parser!(u32).range(240..=4320))]
+        height: u32,
+        /// ffmpeg executable; found as for `video` when not given.
+        #[arg(long)]
+        ffmpeg: Option<String>,
+    },
+    /// Print a replay's header and frame statistics.
+    Info {
+        replay: PathBuf,
+        /// Emit machine-readable JSON instead of text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run the integrity check for one replay against its map.
+    Verify {
+        replay: PathBuf,
+        /// Map file: .rhm, .sspm or the game's cache .json; for a replay of
+        /// the free client its .phxm export, its map folder or objects.phxmo.
+        #[arg(long)]
+        map: PathBuf,
+    },
+    /// Validate every replay in a test-data folder against its manifest
+    /// (testdata_manifest.json) and run the integrity check on each.
+    Check {
+        /// Folder containing testdata_manifest.json plus the files it lists.
+        testdata: PathBuf,
+    },
+    /// Render a single still frame of a replay to a PNG.
+    Frame {
+        replay: PathBuf,
+        /// Map file: .rhm, .sspm or the game's cache .json; for a replay of
+        /// the free client its .phxm export, its map folder or objects.phxmo.
+        #[arg(long)]
+        map: PathBuf,
+        /// Song time to render, as milliseconds or mm:ss(.ms).
+        #[arg(long)]
+        at: String,
+        /// Output PNG path.
+        #[arg(long, short)]
+        out: PathBuf,
+        /// Output width in pixels (320-7680).
+        #[arg(long, default_value_t = 1920, value_parser = clap::value_parser!(u32).range(320..=7680))]
+        width: u32,
+        /// Output height in pixels (240-4320).
+        #[arg(long, default_value_t = 1080, value_parser = clap::value_parser!(u32).range(240..=4320))]
+        height: u32,
+        /// The player's config.json or exported .rhs skin (adopts their
+        /// note skin, camera, colours). Defaults applied when omitted.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Directory with the game's built-in assets (builtin_colorsets.json
+        /// + notes/borders/cursors) to resolve built-in skin references.
+        #[arg(long)]
+        game_assets: Option<PathBuf>,
+        /// Apply the HUD layout arranged in the desktop app (element
+        /// positions, sizes, visibility, error/aim meters). Without an app
+        /// settings file the render is unchanged.
+        #[arg(long)]
+        app_layout: bool,
+        /// Take that layout from this settings.json instead of the app's
+        /// own; implies --app-layout.
+        #[arg(long, value_name = "FILE")]
+        app_layout_file: Option<PathBuf>,
+    },
+    /// Render a replay to an MP4 video (frames → ffmpeg + audio).
+    Video {
+        replay: PathBuf,
+        #[command(flatten)]
+        common: VideoCommon,
+        /// Second replay of the same map, rendered as a ghost overlay
+        /// (cursor + trail in orange, with a versus panel).
+        #[arg(long)]
+        ghost_replay: Option<PathBuf>,
+        /// Seconds of results screen appended when the clip reaches the end
+        /// of the run (0 disables).
+        #[arg(long, default_value_t = 4.0)]
+        results_secs: f64,
+        /// Apply the HUD layout arranged in the desktop app (see
+        /// `frame --app-layout`).
+        #[arg(long)]
+        app_layout: bool,
+        /// Take that layout from this settings.json instead of the app's
+        /// own; implies --app-layout.
+        #[arg(long, value_name = "FILE")]
+        app_layout_file: Option<PathBuf>,
+    },
+    /// Render a map with a synthetic cursor (no replay). The video carries
+    /// a metadata tag, and the AUTOPLAY ticker unless --no-banner is given.
+    Autoplay {
+        #[command(flatten)]
+        common: VideoCommon,
+        /// How the cursor moves: "normal" (soft, direct) or "dance".
+        #[arg(long, default_value = "dance", value_parser = ["normal", "dance"])]
+        movement: String,
+        /// How it aims: "centre" (through every note's centre, a corner
+        /// turned on the note) or "flow" (like a player: jumps as round
+        /// arcs, a little inside a stream's corners, a wait and a late way
+        /// in at a pause).
+        #[arg(long, default_value = "centre", value_parser = ["centre", "flow"])]
+        aim: String,
+        /// How wide the arcs and boomerangs get under "dance".
+        #[arg(long, default_value = "medium", value_parser = ["subtle", "medium", "wild"])]
+        dance: String,
+        /// Real seconds without a note before the cursor rests in the centre (2 to 8).
+        #[arg(long, default_value_t = 4.5)]
+        rest: f64,
+        /// The game's speed mod, 0.80 to 2.00 in steps of 0.05 (song, approach and cursor follow it).
+        #[arg(long, default_value_t = 1.0)]
+        speed_mod: f32,
+        /// Leave the AUTOPLAY ticker off the top of the video. The metadata
+        /// tag stays.
+        #[arg(long)]
+        no_banner: bool,
+    },
+}
+
+fn load_config(
+    path: &Option<PathBuf>,
+    game_assets: &Option<PathBuf>,
+) -> anyhow::Result<rhythia_render::SkinConfig> {
+    let mut cfg = match path {
+        Some(p) => rhythia_render::SkinConfig::from_path(p)
+            .with_context(|| format!("reading skin config {}", p.display()))?,
+        None => rhythia_render::SkinConfig::default(),
+    };
+    // Resolve built-in colorset/textures the config references by name from
+    // the game's assets (the player's install / an extracted copy).
+    if let Some(dir) = game_assets {
+        cfg.resolve_builtins(&rhythia_render::BuiltinAssets::load(dir));
+    }
+    Ok(cfg)
+}
+
+// -------------------------------------------------------------- app layout
+
+/// The layout half of the desktop app's settings file: where the drag editor
+/// put each HUD element, how large, which ones are on, and the optional
+/// overlay meters. The rest of what the app stores (resolution, encoder,
+/// output paths, background) already has its own flag here and is ignored:
+/// a CLI render must stay driven by its command line.
+///
+/// This mirrors `Settings` in crates/gui/src/main.rs by FIELD NAME; the app
+/// is a binary crate, so its types cannot be imported. Any rename there has
+/// to be repeated here (see also its `apply_overrides`).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AppLayout {
+    hud_overrides: BTreeMap<String, bool>,
+    hud_positions: BTreeMap<String, [f32; 2]>,
+    hud_scales: BTreeMap<String, f32>,
+    /// Absent = the app never wrote this meter; keep the config's own.
+    error_meter: Option<MeterSettings>,
+    aim_meter: Option<MeterSettings>,
+    race_delta: Option<MeterSettings>,
+}
+
+/// One overlay meter's placement, as the app stores it.
+#[derive(Deserialize, Clone, Copy)]
+#[serde(default)]
+struct MeterSettings {
+    enabled: bool,
+    x: f32,
+    y: f32,
+    ghost_x: Option<f32>,
+    ghost_y: Option<f32>,
+    scale: f32,
+    alpha: f32,
+}
+
+impl Default for MeterSettings {
+    fn default() -> Self {
+        MeterSettings {
+            enabled: false,
+            x: 0.5,
+            y: 0.88,
+            ghost_x: None,
+            ghost_y: None,
+            scale: 1.0,
+            alpha: 0.9,
+        }
+    }
+}
+
+impl MeterSettings {
+    fn apply(self, target: &mut rhythia_render::config::ErrorMeter) {
+        target.enabled = self.enabled;
+        target.x = self.x.clamp(0.0, 1.0);
+        target.y = self.y.clamp(0.0, 1.0);
+        target.ghost_x = self.ghost_x.map(|v| v.clamp(0.0, 1.0));
+        target.ghost_y = self.ghost_y.map(|v| v.clamp(0.0, 1.0));
+        target.scale = self.scale.clamp(0.4, 2.5);
+        target.alpha = self.alpha.clamp(0.05, 1.0);
+    }
+}
+
+impl AppLayout {
+    /// Applies the layout onto a loaded config, in the app's own order. An
+    /// element the user never overrode keeps the skin config's value, so
+    /// `--config` still decides everything the app was not asked about.
+    fn apply(&self, cfg: &mut rhythia_render::SkinConfig) {
+        for (key, &on) in &self.hud_overrides {
+            let h = &mut cfg.hud;
+            match key.as_str() {
+                "song_info" => h.song_info = on,
+                "song_progress" => h.song_progress_bar = on,
+                "combo_ring" => h.combo_ring = on,
+                "pauses" => h.pauses = on,
+                "grade" => h.grade = on,
+                "accuracy" => h.accuracy = on,
+                "score" => h.score = on,
+                "points" => h.points = on,
+                "misses" => h.misses = on,
+                "notes" => h.notes = on,
+                "health_bar" => h.health_bar = on,
+                // Both of these are hidden in the game by zeroing an
+                // opacity, so switching them back on needs a visible value.
+                "combo_text" => {
+                    h.playfield_combo_text = on;
+                    if on && h.combo_text_opacity <= 0.0 {
+                        h.combo_text_opacity = 0.05;
+                    }
+                }
+                "miss_marker" => {
+                    if !on {
+                        h.miss_effect_opacity = 0.0;
+                    } else if h.miss_effect_opacity <= 0.0 {
+                        h.miss_effect_opacity = 1.0;
+                    }
+                }
+                "speed_label" => h.speed_label = on,
+                _ => {}
+            }
+        }
+        // The app clamps drags and resizes as they happen; a hand-edited or
+        // older file carries no such promise.
+        cfg.hud.positions = self
+            .hud_positions
+            .iter()
+            .map(|(k, p)| (k.clone(), [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)]))
+            .collect();
+        cfg.hud.scales = self
+            .hud_scales
+            .iter()
+            .map(|(k, &s)| (k.clone(), s.clamp(0.4, 2.5)))
+            .collect();
+        if let Some(m) = self.error_meter {
+            m.apply(&mut cfg.hud.error_meter);
+        }
+        if let Some(m) = self.aim_meter {
+            m.apply(&mut cfg.hud.aim_meter);
+        }
+        if let Some(m) = self.race_delta {
+            m.apply(&mut cfg.hud.race_delta);
+        }
+    }
+}
+
+/// Where the desktop app keeps its settings. Spelled out rather than pulled
+/// in via the app's `dirs` dependency: one platform rule is cheaper here
+/// than a crate, but it has to keep matching `config_dir()` over there.
+fn app_settings_path() -> PathBuf {
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            // The spec says a relative XDG_CONFIG_HOME is to be ignored.
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    };
+    base.unwrap_or_else(|| PathBuf::from("."))
+        .join("rhythr")
+        .join("settings.json")
+}
+
+/// None = nothing to apply: neither flag given, or the app has never written
+/// its settings file. Somebody who only ever used the CLI renders exactly as
+/// before.
+fn load_app_layout(use_app: bool, file: &Option<PathBuf>) -> anyhow::Result<Option<AppLayout>> {
+    let (path, named) = match file {
+        Some(p) => (p.clone(), true),
+        None if use_app => (app_settings_path(), false),
+        None => return Ok(None),
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        // A file the user named is a typo when it's missing; the app's own
+        // is simply absent until the app has run once.
+        Err(e) if named || e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(
+                anyhow::Error::new(e).context(format!("reading app layout {}", path.display()))
+            )
+        }
+        Err(_) => {
+            eprintln!(
+                "note: no app settings at {}, rendering the config's own HUD layout",
+                path.display()
+            );
+            return Ok(None);
+        }
+    };
+    // Loud on a broken file: silently rendering the wrong look costs an
+    // encode, and the app keeps a `.broken` copy for exactly this case.
+    let layout: AppLayout = serde_json::from_str(&text)
+        .with_context(|| format!("parsing app layout {}", path.display()))?;
+    Ok(Some(layout))
+}
+
+fn parse_time_ms(text: &str) -> anyhow::Result<f64> {
+    if let Some((m, s)) = text.split_once(':') {
+        let m: f64 = m.trim().parse()?;
+        let s: f64 = s.trim().parse()?;
+        Ok((m * 60.0 + s) * 1000.0)
+    } else {
+        Ok(text.trim().parse()?)
+    }
+}
+
+/// Says so once when a run used something the render cannot show. The
+/// video is otherwise genuine, so this is a note rather than a refusal:
+/// chaos in particular moves every note with a seed the replay never
+/// stored, and a render of one is an ordinary chart with the mod's icon on
+/// the results screen, which is exactly what a viewer would misread.
+fn warn_unreproducible_mods(r: &rhythia_formats::rhr::Replay) {
+    let names = rhythia_render::mods::unsupported_mods(r);
+    if !names.is_empty() {
+        eprintln!(
+            "warning: this run used {}, which rhythr cannot reproduce. The chart is \
+             rendered as stored, so the video is not the field this player saw",
+            names.join(", ")
+        );
+    }
+}
+
+/// Where an ffmpeg may be when `--ffmpeg` is not given. The release ships
+/// the CLI on its own, so unlike the app it cannot count on a copy next to
+/// itself; it looks there first all the same (Windows), then in the app's
+/// install folder (the Windows installer puts ffmpeg.exe next to rhythr.exe,
+/// so a CLI downloaded by itself finds the ffmpeg the app brought along),
+/// then on PATH. On Linux and macOS the distro's or brew's ffmpeg on PATH
+/// comes first, as in the app: its VAAPI and NVENC are linked against the
+/// system's own driver libraries, where a static build can misbehave, and
+/// the copy next to the CLI is the fallback. Nothing found: the bare name,
+/// so the error names what was tried.
+struct FfmpegPlaces {
+    /// `ffmpeg.exe` on Windows, `ffmpeg` elsewhere.
+    name: String,
+    /// Whether PATH has one.
+    in_path: bool,
+    /// The copy next to this executable.
+    sibling: Option<PathBuf>,
+    /// The copies an installed rhythr app leaves at a known place.
+    installs: Vec<PathBuf>,
+    /// Whether the copies on disk win over PATH (Windows) or PATH wins
+    /// (Linux, macOS).
+    sibling_first: bool,
+}
+
+impl FfmpegPlaces {
+    /// The places on this machine.
+    fn here() -> Self {
+        let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }.to_string();
+        let in_path = std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(&name).is_file()));
+        let sibling = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(&name)));
+        let mut installs = Vec::new();
+        if cfg!(windows) {
+            // The NSIS installer's per-user folder, then the per-machine one.
+            for var in ["LOCALAPPDATA", "ProgramFiles"] {
+                if let Some(base) = std::env::var_os(var) {
+                    installs.push(PathBuf::from(base).join("rhythr").join(&name));
+                }
+            }
+        }
+        Self { name, in_path, sibling, installs, sibling_first: cfg!(windows) }
+    }
+
+    /// The ffmpeg to run: `explicit` when given, else the first place that
+    /// exists in the order described above.
+    fn pick(&self, explicit: Option<&str>) -> String {
+        if let Some(f) = explicit.map(str::trim).filter(|f| !f.is_empty()) {
+            return f.to_string();
+        }
+        if !self.sibling_first && self.in_path {
+            return self.name.clone();
+        }
+        self.sibling
+            .iter()
+            .chain(self.installs.iter())
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.name.clone())
+    }
+}
+
+/// The ffmpeg to run for a `--ffmpeg` given or not.
+fn resolve_ffmpeg(explicit: Option<&str>) -> String {
+    FfmpegPlaces::here().pick(explicit)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(ok) => {
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            // The same code the desktop app would print for this failure, so
+            // a report is worth the same whichever one produced it.
+            eprintln!("error: {}", rhythia_errcode::stamp(&format!("{err:#}")));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> anyhow::Result<bool> {
+    match Cli::parse().command {
+        Command::BenchTransport {
+            width,
+            height,
+            ffmpeg,
+        } => {
+            let ffmpeg = resolve_ffmpeg(ffmpeg.as_deref());
+            // Distinguish "ffmpeg cannot run" from "every transport failed":
+            // without this the whole table printed "failed" and the command
+            // still exited 0, so a script could not tell a broken ffmpeg from
+            // a measurement.
+            if !rhythia_render::video::ffmpeg_runs(&ffmpeg) {
+                anyhow::bail!("ffmpeg could not be run ({ffmpeg}); nothing to measure");
+            }
+            eprintln!("measuring at {width}x{height} (a few seconds)…");
+            let b = rhythia_render::transport::benchmark(&ffmpeg, width, height);
+            for m in &b.results {
+                match m.fps {
+                    Some(f) => println!("  {:<22} {:>8.0} frames/s", m.transport.label(), f),
+                    None => println!("  {:<22} {:>8}", m.transport.label(), "failed"),
+                }
+            }
+            println!();
+            println!("=> {}", b.summary());
+            // Non-zero exit if nothing could actually be measured.
+            Ok(b.best.is_some())
+        }
+        Command::Info { replay, json } => {
+            let r = Replay::from_path(&replay)
+                .with_context(|| format!("reading {}", replay.display()))?;
+            if json {
+                print_info_json(&r);
+            } else {
+                print_info(&r);
+            }
+            Ok(true)
+        }
+        Command::Verify { replay, map } => {
+            let mut r = Replay::from_path(&replay)
+                .with_context(|| format!("reading {}", replay.display()))?;
+            let m = Map::from_path(&map).with_context(|| format!("reading {}", map.display()))?;
+            // Wall-clock replays are legitimate; don't flag them as
+            // tampered just for their time base.
+            rhythia_sim::timebase::normalize(&mut r, &m);
+            let report = integrity::verify_replay(&r, &m);
+            print_report(&report, r.hits);
+            Ok(report.consistent())
+        }
+        Command::Check { testdata } => manifest::check_folder(&testdata),
+        Command::Frame {
+            replay,
+            map,
+            at,
+            out,
+            width,
+            height,
+            config,
+            game_assets,
+            app_layout,
+            app_layout_file,
+        } => {
+            let song_ms = parse_time_ms(&at).context("parsing --at")?;
+            let r = Replay::from_path(&replay)
+                .with_context(|| format!("reading {}", replay.display()))?;
+            let m = Map::from_path(&map).with_context(|| format!("reading {}", map.display()))?;
+            let mut r = r;
+            rhythia_sim::timebase::normalize(&mut r, &m);
+            let mut cfg = load_config(&config, &game_assets)?;
+            if let Some(layout) = load_app_layout(app_layout, &app_layout_file)? {
+                layout.apply(&mut cfg);
+            }
+
+            // Surface tampering before spending time rendering.
+            let report = integrity::verify_replay(&r, &m);
+            if !report.consistent() {
+                // Loading the wrong chart is a mistake, not tampering, and it
+                // is by far the likelier of the two. Saying "possibly
+                // manipulated" for it accused people of something they had
+                // not done.
+                if integrity::looks_like_the_wrong_map(r.hits, &report, false) {
+                    eprintln!(
+                        "warning: most recorded hits find no note on this map. This is \
+                         probably not the map that was played"
+                    );
+                } else {
+                    eprintln!("warning: replay data is inconsistent (possibly manipulated)");
+                }
+            }
+
+            let mut params = rhythia_render::scene::SceneParams::from(&cfg);
+            let mut renderer =
+                rhythia_render::Renderer::new(width, height, cfg.hud_fonts().as_slice())
+                    .context("initialising GPU renderer")?;
+            renderer.ensure_hud_text(&rhythia_render::hud::atlas_text(&m, &r));
+            let skin = renderer.prepare_skin(&cfg);
+            // Show the field the player actually saw (mirror/hardrock).
+            warn_unreproducible_mods(&r);
+            let (m, mods) = rhythia_render::mods::map_for_replay(&m, &r);
+            params.apply_mods(&mods);
+            params.apply_speed(r.speed);
+            let hud_state = rhythia_render::hud::HudState::new(&m, &r);
+            let pixels = renderer
+                .render_still(&params, &cfg, &skin, &r, &m, song_ms, Some(&hud_state))
+                .context("rendering frame")?;
+            rhythia_render::write_png(&out, &pixels, width, height)
+                .with_context(|| format!("writing {}", out.display()))?;
+            println!(
+                "rendered {}x{} at {:.0} ms -> {}",
+                width,
+                height,
+                song_ms,
+                out.display()
+            );
+            Ok(true)
+        }
+        Command::Video { replay, common, ghost_replay, results_secs, app_layout, app_layout_file } => render_run(
+            RunSource::Replay(replay),
+            common,
+            VideoExtra { ghost_replay, results_secs, app_layout, app_layout_file },
+        ),
+        Command::Autoplay { common, movement, aim, dance, rest, speed_mod, no_banner } => {
+            use rhythia_render::autoplay::{Aim, AutoplaySettings, DanceAmount, Movement};
+            let settings = AutoplaySettings {
+                movement: if movement == "normal" { Movement::Normal } else { Movement::Dance },
+                aim: if aim == "flow" { Aim::Flow } else { Aim::Centre },
+                dance: match dance.as_str() {
+                    "subtle" => DanceAmount::Subtle,
+                    "wild" => DanceAmount::Wild,
+                    _ => DanceAmount::Medium,
+                },
+                rest_secs: rest,
+                speed_mod,
+                banner: !no_banner,
+            }
+            .normalized();
+            if (settings.speed_mod - speed_mod).abs() > 1e-6 || (settings.rest_secs - rest).abs() > 1e-9 {
+                eprintln!(
+                    "note: rendering with speed mod {:.2}x and rest {:.1} s (snapped to the grids)",
+                    settings.speed_mod, settings.rest_secs
+                );
+            }
+            render_run(
+                RunSource::Autoplay(settings),
+                common,
+                VideoExtra { ghost_replay: None, results_secs: 0.0, app_layout: false, app_layout_file: None },
+            )
+        }
+    }
+}
+
+/// The shared body of `video` and `autoplay`: load, configure, render.
+fn render_run(source: RunSource, common: VideoCommon, extra: VideoExtra) -> anyhow::Result<bool> {
+    let VideoCommon {
+        map,
+        out,
+        audio,
+        audio_own_speed,
+        hitsound,
+        pitch,
+        start,
+        end,
+        fps,
+        speed,
+        target_size_mb,
+        width,
+        height,
+        quality,
+        crf,
+        no_tcp_feed,
+        socket_chunk,
+        dry_run,
+        motion_blur,
+        music_volume,
+        hitsound_volume,
+        preset,
+        encoder,
+        ffmpeg,
+        config,
+        game_assets,
+        no_racing_delta,
+        background,
+        background_dim,
+        background_zoom,
+        background_x,
+        background_y,
+        background_start,
+        background_sync,
+    } = common;
+    let ffmpeg = resolve_ffmpeg(ffmpeg.as_deref());
+    let VideoExtra { ghost_replay, results_secs, app_layout, app_layout_file } = extra;
+    let autoplay = matches!(source, RunSource::Autoplay(_));
+    let source_name: String = match &source {
+        RunSource::Replay(p) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        RunSource::Autoplay(_) => "Autoplay".to_string(),
+    };
+    {
+            // h.264 refuses an odd side, and the GPU colour conversion needs
+            // a width divisible by four (four pixels per 32-bit word), so an
+            // unrounded size either fails minutes in or runs ten times slower
+            // at the conversion with nothing said. The GUI rounds for you;
+            // here it is worth saying out loud, since a script may be passing
+            // the number.
+            let (width, height) = {
+                let w = (width / 4 * 4).clamp(320, 7680);
+                let h = (height / 2 * 2).clamp(240, 4320);
+                if (w, h) != (width, height) {
+                    eprintln!("note: rendering at {w}x{h} (width to a multiple of 4, height to an even number)");
+                }
+                (w, h)
+            };
+            let mut m =
+                Map::from_path(&map).with_context(|| format!("reading {}", map.display()))?;
+            let r = match &source {
+                RunSource::Replay(replay) => {
+                    Replay::from_path(replay).with_context(|| format!("reading {}", replay.display()))?
+                }
+                RunSource::Autoplay(settings) => {
+                    rhythia_render::autoplay::generate(&m, settings, fps).map_err(|e| {
+                        anyhow::anyhow!(rhythia_errcode::stamp_in(rhythia_errcode::Area::Autoplay, &e.to_string()))
+                    })?
+                }
+            };
+            // Cache-JSON maps don't embed their cover; look for a sibling
+            // "…cover.png" sharing the map's name prefix (results screen bg).
+            if m.cover.is_none() {
+                let name = map.file_stem().unwrap_or_default().to_string_lossy();
+                let prefix = name.trim_end_matches("map_json").trim_end_matches('_');
+                let candidate = map.with_file_name(if prefix.is_empty() {
+                    "cover.png".to_string()
+                } else {
+                    format!("{prefix}_cover.png")
+                });
+                if let Ok(bytes) = std::fs::read(&candidate) {
+                    m.cover = Some(bytes);
+                }
+            }
+            let mut cfg = load_config(&config, &game_assets)?;
+            if let Some(layout) = load_app_layout(app_layout, &app_layout_file)? {
+                layout.apply(&mut cfg);
+            }
+            // The opt-out wins over the app layout; the widget is otherwise
+            // on by default (HudConfig::default), as it always was.
+            if no_racing_delta {
+                cfg.hud.race_delta.enabled = false;
+            }
+            let mut background_video = None;
+            if let Some(bg) = &background {
+                let bg_opts = rhythia_render::background::BackgroundOptions {
+                    dim: background_dim.min(100) as f32 / 100.0,
+                    zoom: background_zoom.clamp(100, 400) as f32 / 100.0,
+                    offset: [
+                        background_x.clamp(-100, 100) as f32 / 100.0,
+                        background_y.clamp(-100, 100) as f32 / 100.0,
+                    ],
+                    start_secs: background_start.max(0.0),
+                    sync_offset_secs: 0.0,
+                };
+                let kind = rhythia_render::background::apply_background(&mut cfg, bg, &bg_opts)
+                    .with_context(|| format!("reading background {}", bg.display()))?;
+                if kind == rhythia_render::background::BackgroundKind::Video {
+                    background_video = Some(rhythia_render::video::BackgroundVideo {
+                        path: bg.clone(),
+                        opts: bg_opts,
+                    });
+                }
+            }
+
+            // Normalize BEFORE deriving the range: a wall-clock replay's raw
+            // fail time / length is 1/speed of the song and would truncate the
+            // render (render_video normalizes again, which is idempotent).
+            let mut r = r;
+            rhythia_sim::timebase::normalize(&mut r, &m);
+
+            warn_unreproducible_mods(&r);
+            let report = integrity::verify_replay(&r, &m);
+            if !autoplay && !report.consistent() {
+                // Loading the wrong chart is a mistake, not tampering, and it
+                // is by far the likelier of the two. Saying "possibly
+                // manipulated" for it accused people of something they had
+                // not done.
+                if integrity::looks_like_the_wrong_map(r.hits, &report, false) {
+                    eprintln!(
+                        "warning: most recorded hits find no note on this map. This is \
+                         probably not the map that was played"
+                    );
+                } else {
+                    eprintln!("warning: replay data is inconsistent (possibly manipulated)");
+                }
+            }
+
+            let start_ms = match &start {
+                Some(s) => parse_time_ms(s).context("parsing --start")?,
+                None => 0.0,
+            };
+            let end_ms = match &end {
+                Some(s) => parse_time_ms(s).context("parsing --end")?,
+                None if r.failed() => f64::from(r.fail_time_ms),
+                None => r.length_ms(),
+            };
+            if end_ms <= start_ms {
+                anyhow::bail!("end ({end_ms} ms) must be after start ({start_ms} ms)");
+            }
+            if background_sync == "song" && start_ms > 0.0 {
+                if let Some(bv) = background_video.as_mut() {
+                    let dur = rhythia_render::background::probe_duration(&ffmpeg, &bv.path);
+                    let speed = f64::from(r.speed).clamp(0.25, 3.0);
+                    bv.opts.sync_offset_secs = rhythia_render::background::sync_offset(
+                        start_ms / 1000.0 / speed,
+                        bv.opts.start_secs,
+                        dur,
+                    );
+                }
+            }
+
+            // Audio: explicit flag wins; otherwise use the .rhm's embedded
+            // track if present. A temp file backs the embedded bytes.
+            let mut _audio_tmp: Option<tempfile::NamedTempFile> = None;
+            let audio_path = if let Some(a) = audio {
+                Some(a)
+            } else if let Some(bytes) = &m.audio {
+                let mut tmp = tempfile::Builder::new()
+                    .prefix("rhythia-audio-")
+                    .suffix(".mp3")
+                    .tempfile()
+                    .context("creating audio temp file")?;
+                std::io::Write::write_all(&mut tmp, bytes).context("writing audio temp file")?;
+                let path = tmp.path().to_path_buf();
+                _audio_tmp = Some(tmp);
+                Some(path)
+            } else {
+                if autoplay {
+                    eprintln!(
+                        "note: {}",
+                        rhythia_errcode::stamp_in(rhythia_errcode::Area::Autoplay, "the map has no audio, rendering silent")
+                    );
+                } else {
+                    eprintln!("note: no audio (cache-JSON map has none; pass --audio for sound)");
+                }
+                None
+            };
+
+            let params = rhythia_render::scene::SceneParams::from(&cfg);
+            let mut renderer =
+                rhythia_render::Renderer::new(width, height, cfg.hud_fonts().as_slice())
+                    .context("initialising GPU renderer")?;
+            // The glyph atlas holds ASCII until a title asks for more.
+            renderer.ensure_hud_text(&rhythia_render::hud::atlas_text(&m, &r));
+            if let RunSource::Autoplay(settings) = &source {
+                renderer.set_ticker(rhythia_render::autoplay::ticker_for(settings));
+            }
+
+            // Pick the fastest working encoder: probe the hardware encoders
+            // (NVIDIA, Intel, then VAAPI) unless the user forced a choice.
+            let encoder = match encoder.as_str() {
+                "auto" => rhythia_render::video::hardware_encoders()
+                    .iter()
+                    .copied()
+                    .find(|e| rhythia_render::video::encoder_works(&ffmpeg, e))
+                    .unwrap_or("x264")
+                    .to_string(),
+                other => other.to_string(),
+            };
+            eprintln!(
+                "encoder: {}",
+                match encoder.as_str() {
+                    "nvenc" => "h264_nvenc (NVIDIA hardware)",
+                    "qsv" => "h264_qsv (Intel hardware)",
+                    "vaapi" => "h264_vaapi (VAAPI hardware)",
+                    "amf" => "h264_amf (AMD hardware)",
+                    _ => "libx264 (software)",
+                }
+            );
+            // Hit sounds: the game's default, one of its packs, or a
+            // user file, decoded through ffmpeg when it is not WAV. A
+            // choice that cannot be honoured falls back to the default
+            // rather than silently rendering without hit sounds.
+            let decode_to_wav = |path: &Path| -> Option<Vec<u8>> {
+                let mut cmd = std::process::Command::new(&ffmpeg);
+                let out = cmd
+                    .args(["-v", "error", "-i"])
+                    .arg(path)
+                    .args([
+                        "-f",
+                        "s16le",
+                        "-acodec",
+                        "pcm_s16le",
+                        "-ar",
+                        "44100",
+                        "-ac",
+                        "2",
+                        "pipe:1",
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()?;
+                (out.status.success() && !out.stdout.is_empty())
+                    .then(|| rhythia_render::audio::wrap_pcm16_wav(&out.stdout, 2, 44_100))
+            };
+            let sounds_dir = game_assets
+                .as_ref()
+                .map(|d| d.join("builtin_assets").join("sounds"));
+            let hitsounds = if hitsound_volume > 0 {
+                let default_hit = || {
+                    sounds_dir
+                        .as_ref()
+                        .and_then(|d| std::fs::read(d.join("hit.wav")).ok())
+                };
+                let hit_wav = match hitsound.as_str() {
+                    "default" => default_hit(),
+                    pack @ ("bass" | "creamy" | "pick" | "vulnus") => sounds_dir
+                        .as_ref()
+                        .and_then(|d| decode_to_wav(&d.join(format!("{pack}.mp3"))))
+                        .or_else(default_hit),
+                    path => {
+                        let p = Path::new(path);
+                        std::fs::read(p)
+                            .ok()
+                            .filter(|b| rhythia_render::audio::Clip::from_wav(b).is_some())
+                            .or_else(|| decode_to_wav(p))
+                            .or_else(default_hit)
+                    }
+                };
+                hit_wav.map(|hit_wav| rhythia_render::video::HitsoundOptions {
+                    hit_wav,
+                    miss_wav: sounds_dir
+                        .as_ref()
+                        .and_then(|d| std::fs::read(d.join("miss.wav")).ok()),
+                    volume: hitsound_volume.min(150) as f32 / 100.0,
+                })
+            } else {
+                None
+            };
+            if hitsound_volume > 0 && hitsounds.is_none() {
+                eprintln!("note: hit sounds requested but not found (need --game-assets with extracted sounds)");
+            }
+            let ghost = match &ghost_replay {
+                Some(p) => {
+                    let g = Replay::from_path(p)
+                        .with_context(|| format!("reading ghost replay {}", p.display()))?;
+                    if g.map_id != r.map_id
+                        && !g.beatmap_hash.is_empty()
+                        && g.beatmap_hash != r.beatmap_hash
+                    {
+                        anyhow::bail!("ghost replay was played on a different map");
+                    }
+                    Some(rhythia_render::video::GhostOptions {
+                        replay: g,
+                        color: [1.0, 0.55, 0.24],
+                    })
+                }
+                None => None,
+            };
+            if let Some(g) = &ghost {
+                renderer.ensure_hud_text(&g.replay.player_name);
+            }
+            // Clamping in silence would produce a video at a speed nobody
+            // asked for and no way to tell.
+            let speed = {
+                let usable = rhythia_render::video::clamp_output_speed(speed);
+                if (usable - speed).abs() > 1e-9 {
+                    eprintln!(
+                        "note: --speed {speed} is outside {}-{}, rendering at {usable}x",
+                        rhythia_render::video::OUTPUT_SPEED_MIN,
+                        rhythia_render::video::OUTPUT_SPEED_MAX
+                    );
+                }
+                usable
+            };
+            let opts = rhythia_render::video::VideoOptions {
+                extra_output_args: if autoplay {
+                    rhythia_render::video::AUTOPLAY_METADATA.iter().map(|s| s.to_string()).collect()
+                } else {
+                    Vec::new()
+                },
+                fps,
+                output_speed: speed,
+                target_size_mb,
+                start_ms,
+                end_ms,
+                ffmpeg,
+                audio: audio_path,
+                audio_follows_run: !audio_own_speed,
+                pitch_lock_override: match pitch.as_str() {
+                    "locked" => Some(true),
+                    "pitched" => Some(false),
+                    _ => None,
+                },
+                tcp_feed: !no_tcp_feed,
+                socket_chunk,
+                discard_output: dry_run,
+                quality: match crf {
+                    // A raw CRF from an older script still has to mean what
+                    // it always meant, so it is converted rather than read as
+                    // a point on the new, inverted scale. The new scale does
+                    // not reach past CRF 14 or 34, so anything outside that
+                    // is coerced, and says so, rather than quietly encoding
+                    // something other than what was asked for.
+                    Some(c) => {
+                        let q = rhythia_render::quality::from_legacy_crf(c);
+                        let landed = rhythia_render::quality::x264_crf(q);
+                        if landed != c {
+                            eprintln!(
+                                "note: --crf {c} is outside the range this build can express; \
+                                 encoding at CRF {landed} (--quality {q})"
+                            );
+                        }
+                        q
+                    }
+                    None => {
+                        quality.clamp(rhythia_render::quality::MIN, rhythia_render::quality::MAX)
+                    }
+                },
+                preset,
+                encoder,
+                results_secs,
+                motion_blur,
+                music_volume: music_volume.min(150) as f32 / 100.0,
+                hitsounds,
+                ghost,
+                background_video,
+            };
+
+            // The two numbers people check before walking away: how much
+            // song is being rendered, and how long the file will be. They
+            // are the same only at 1.00x. The results screen counts toward
+            // the file (same gate as the renderer: only when the clip
+            // reaches the end of the run), and it is real time, untouched
+            // by any speed.
+            let song_secs = (end_ms - start_ms) / 1000.0;
+            let run_end = if r.failed() {
+                f64::from(r.fail_time_ms)
+            } else {
+                r.length_ms()
+            };
+            let tail_secs = if results_secs > 0.0 && end_ms >= run_end - 500.0 {
+                results_secs
+            } else {
+                0.0
+            };
+            let video_secs = song_secs / (r.speed as f64 * speed).max(1e-9) + tail_secs;
+            println!(
+                "rendering {song_secs:.1}s of {} @ {}x{}/{} (run {:.2}x, output {:.2}x) -> {:.1}s \
+                 video -> {}",
+                source_name,
+                width,
+                height,
+                fps,
+                r.speed,
+                speed,
+                video_secs,
+                out.display()
+            );
+            let start_t = std::time::Instant::now();
+            let stats = rhythia_render::video::render_video(
+                &renderer,
+                &params,
+                &cfg,
+                &r,
+                &m,
+                &out,
+                &opts,
+                |done, total| {
+                    if done % 30 == 0 || done == total {
+                        let pct = 100 * done / total;
+                        eprint!("\r  {pct:3}%  ({done}/{total} frames)   ");
+                    }
+                    true
+                },
+            )
+            .context("rendering video")?;
+            eprintln!();
+            eprintln!("  {}", stats.summary());
+            // --dry-run encodes nothing and writes no file, so it must not
+            // claim "done -> <path>" for a path it never created.
+            if dry_run {
+                println!(
+                    "measured in {:.1}s (diagnostic run: no file written)",
+                    start_t.elapsed().as_secs_f64()
+                );
+            } else {
+                // A size target that was quietly not applied would leave a
+                // file that looks like it was meant to come out that big.
+                if let Some(t) = &stats.size_target {
+                    match t.warning() {
+                        Some(w) => eprintln!("warning: {w}"),
+                        None => {
+                            if let rhythia_render::video::SizeTarget::Aimed { mb, kbps } = t {
+                                eprintln!("  aimed at {mb} MB ({kbps:.0} kbit/s video)");
+                            }
+                        }
+                    }
+                }
+                let size = std::fs::metadata(&out)
+                    .ok()
+                    .map(|m| format!(" ({})", format_bytes(m.len())))
+                    .unwrap_or_default();
+                println!(
+                    "done in {:.1}s -> {}{size}",
+                    start_t.elapsed().as_secs_f64(),
+                    out.display()
+                );
+            }
+            Ok(true)
+    }
+}
+
+/// Bytes in the units an upload limit is quoted in. Mirrors format_bytes
+/// in the desktop app so the two agree.
+fn format_bytes(n: u64) -> String {
+    const MB: f64 = 1_048_576.0;
+    let mb = n as f64 / MB;
+    if mb >= 1024.0 {
+        format!("{:.2} GB", mb / 1024.0)
+    } else if mb >= 100.0 {
+        format!("{mb:.0} MB")
+    } else if mb >= 1.0 {
+        format!("{mb:.1} MB")
+    } else {
+        format!("{:.0} KB", n as f64 / 1024.0)
+    }
+}
+
+fn print_info(r: &Replay) {
+    println!("version        {}", r.version);
+    println!("player         {}", r.player_name);
+    println!("map id         {} ({})", r.map_id, r.legacy_map_id);
+    println!("mode           {}", r.mode);
+    println!(
+        "played (unix)  {}",
+        r.unix_ms()
+            .map_or_else(|| "- (invalid timestamp)".into(), |ms| format!("{ms} ms"))
+    );
+    println!("passed         {}", r.passed);
+    println!("mods           {}", r.mods);
+    let unreproducible = rhythia_render::mods::unsupported_mods(r);
+    if !unreproducible.is_empty() {
+        println!(
+            "               ^ rhythr cannot reproduce {}",
+            unreproducible.join(", ")
+        );
+    }
+    println!("speed          {}", r.speed);
+    println!(
+        "pitch          {}",
+        if r.pitch_lock {
+            "locked (tempo only)"
+        } else {
+            "shifts with speed"
+        }
+    );
+    println!("total score    {}", r.total_score);
+    println!("accuracy       {:.4} %", r.accuracy_pct);
+    println!("hits/misses    {}/{}", r.hits, r.misses);
+    println!("points (SP)    {}", r.points);
+    println!(
+        "fail time      {}",
+        if r.failed() {
+            format!("{} ms", r.fail_time_ms)
+        } else {
+            "- (passed)".into()
+        }
+    );
+    println!("beatmap hash   {}", r.beatmap_hash);
+    println!(
+        "frames         {} ({:.1} s, {} flagged)",
+        r.frames.len(),
+        r.length_ms() / 1000.0,
+        r.flagged_frames()
+    );
+    if r.trailing_bytes > 0 {
+        println!("!! trailing    {} unparsed bytes", r.trailing_bytes);
+    }
+}
+
+fn print_info_json(r: &Replay) {
+    let value = serde_json::json!({
+        "version": r.version,
+        "player": r.player_name,
+        "map_id": r.map_id,
+        "legacy_map_id": r.legacy_map_id,
+        "mode": r.mode,
+        "unix_ms": r.unix_ms(),
+        "passed": r.passed,
+        "mods": r.mods,
+        "unsupported_mods": rhythia_render::mods::unsupported_mods(r),
+        "spin": r.spin,
+        "speed": r.speed,
+        "pitch_lock": r.pitch_lock,
+        "total_score": r.total_score,
+        "accuracy_pct": r.accuracy_pct,
+        "hits": r.hits,
+        "misses": r.misses,
+        "points": r.points,
+        "fail_time_ms": r.fail_time_ms,
+        "beatmap_hash": r.beatmap_hash,
+        "frame_count": r.frames.len(),
+        "length_ms": r.length_ms(),
+        "flagged_frames": r.flagged_frames(),
+        "trailing_bytes": r.trailing_bytes,
+    });
+    println!("{}", serde_json::to_string_pretty(&value).unwrap());
+}
+
+fn print_report(report: &integrity::IntegrityReport, replay_hits: i32) {
+    for check in &report.checks {
+        let mark = if check.ok { "ok " } else { "FAIL" };
+        let sev = match check.severity {
+            integrity::Severity::Error => "",
+            integrity::Severity::Warning => " (warning)",
+        };
+        println!(
+            "{mark}  {}{sev}: expected {}, got {}",
+            check.name, check.expected, check.actual
+        );
+    }
+    if report.consistent() {
+        println!("=> replay data is consistent");
+    } else if integrity::looks_like_the_wrong_map(replay_hits, &report, false) {
+        println!("=> PROBABLY THE WRONG MAP: most recorded hits find no note here");
+    } else {
+        println!("=> REPLAY DATA INCONSISTENT (possibly manipulated)");
+    }
+}
+
+#[cfg(test)]
+mod autoplay_flag_tests {
+    use super::*;
+
+    #[test]
+    fn autoplay_parses_its_flags() {
+        let cli = Cli::try_parse_from([
+            "rhythr-cli", "autoplay", "--map", "m.rhm", "-o", "o.mp4", "--movement", "normal", "--aim", "flow", "--dance", "wild",
+            "--rest", "6", "--speed-mod", "1.5", "--fps", "30",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Autoplay { movement, aim, dance, rest, speed_mod, no_banner, common } => {
+                assert_eq!(movement, "normal");
+                assert_eq!(aim, "flow");
+                assert!(!no_banner, "the banner is on unless asked away");
+                assert_eq!(dance, "wild");
+                assert!((rest - 6.0).abs() < 1e-9 && (speed_mod - 1.5).abs() < 1e-6 && common.fps == 30);
+                assert_eq!(common.map, PathBuf::from("m.rhm"));
+            }
+            _ => panic!("wrong command"),
+        }
+        assert!(Cli::try_parse_from(["rhythr-cli", "autoplay", "--map", "m.rhm", "-o", "o.mp4", "--movement", "sideways"]).is_err());
+        assert!(Cli::try_parse_from(["rhythr-cli", "autoplay", "--map", "m.rhm", "-o", "o.mp4", "--aim", "corners"]).is_err());
+        // the video command keeps its shape
+        let cli = Cli::try_parse_from(["rhythr-cli", "video", "r.rhr", "--map", "m.rhm", "-o", "o.mp4", "--speed", "0.5", "--results-secs", "2"]).unwrap();
+        match cli.command {
+            Command::Video { replay, common, results_secs, .. } => {
+                assert_eq!(replay, PathBuf::from("r.rhr"));
+                assert!((common.speed - 0.5).abs() < 1e-9 && (results_secs - 2.0).abs() < 1e-9);
+            }
+            _ => panic!("wrong command"),
+        }
+    }
+
+    #[test]
+    fn autoplay_can_leave_the_banner_out() {
+        let cli = Cli::try_parse_from(["rhythr-cli", "autoplay", "--map", "m.rhm", "-o", "o.mp4", "--no-banner"]).unwrap();
+        match cli.command {
+            Command::Autoplay { no_banner, .. } => assert!(no_banner),
+            _ => panic!("wrong command"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod ffmpeg_lookup_tests {
+    use super::*;
+
+    /// Lays the asked-for copies out under `dir` ("bin" stands for the
+    /// folder this CLI runs from, "install" for the app's install folder)
+    /// and describes them the way `FfmpegPlaces::here` would.
+    fn places(dir: &Path, sibling: bool, install: bool, in_path: bool, sibling_first: bool) -> FfmpegPlaces {
+        let sib = dir.join("bin").join("ffmpeg");
+        let inst = dir.join("install").join("ffmpeg");
+        for (want, p) in [(sibling, &sib), (install, &inst)] {
+            if want {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, b"").unwrap();
+            }
+        }
+        FfmpegPlaces { name: "ffmpeg".into(), in_path, sibling: Some(sib), installs: vec![inst], sibling_first }
+    }
+
+    #[test]
+    fn an_explicit_ffmpeg_wins_over_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = places(dir.path(), true, true, true, true);
+        assert_eq!(p.pick(Some("C:/tools/ffmpeg.exe")), "C:/tools/ffmpeg.exe");
+        assert_eq!(p.pick(Some("  ")), p.pick(None), "a blank value counts as none");
+    }
+
+    #[test]
+    fn the_copy_next_to_the_cli_comes_before_the_apps_install_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = places(dir.path(), true, true, true, true);
+        assert_eq!(PathBuf::from(p.pick(None)), dir.path().join("bin").join("ffmpeg"));
+    }
+
+    #[test]
+    fn a_cli_on_its_own_finds_the_ffmpeg_the_app_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = places(dir.path(), false, true, true, true);
+        assert_eq!(PathBuf::from(p.pick(None)), dir.path().join("install").join("ffmpeg"));
+    }
+
+    #[test]
+    fn where_the_distros_ffmpeg_comes_first_the_bare_name_is_used_when_path_has_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = places(dir.path(), true, true, true, false);
+        assert_eq!(p.pick(None), "ffmpeg");
+        let p = places(dir.path(), true, false, false, false);
+        assert_eq!(
+            PathBuf::from(p.pick(None)),
+            dir.path().join("bin").join("ffmpeg"),
+            "without one on PATH the copy next to the CLI serves"
+        );
+    }
+
+    #[test]
+    fn with_nothing_found_the_bare_name_is_tried_so_the_error_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = places(dir.path(), false, false, false, true);
+        assert_eq!(p.pick(None), "ffmpeg");
+    }
+
+    #[test]
+    fn the_places_on_this_machine_follow_the_platforms_rule() {
+        let p = FfmpegPlaces::here();
+        assert_eq!(p.name, if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        assert_eq!(p.sibling_first, cfg!(windows), "Windows trusts the shipped copy, Linux the distro's");
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        assert_eq!(p.sibling, Some(exe_dir.join(&p.name)));
+        assert_eq!(p.installs.is_empty(), !cfg!(windows), "only the Windows installer leaves an ffmpeg at a known place");
+    }
+
+    #[test]
+    fn the_ffmpeg_flag_is_optional_and_taken_as_given() {
+        let cli = Cli::try_parse_from(["rhythr-cli", "autoplay", "--map", "m.rhm", "-o", "o.mp4"]).unwrap();
+        match cli.command {
+            Command::Autoplay { common, .. } => assert_eq!(common.ffmpeg, None),
+            _ => panic!("wrong command"),
+        }
+        let cli = Cli::try_parse_from(["rhythr-cli", "autoplay", "--map", "m.rhm", "-o", "o.mp4", "--ffmpeg", "D:/ff/ffmpeg.exe"]).unwrap();
+        match cli.command {
+            Command::Autoplay { common, .. } => assert_eq!(common.ffmpeg.as_deref(), Some("D:/ff/ffmpeg.exe")),
+            _ => panic!("wrong command"),
+        }
+    }
+}

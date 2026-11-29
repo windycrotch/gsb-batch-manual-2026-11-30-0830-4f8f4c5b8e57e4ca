@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>rhythr</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+        <polygon points="12,2.6 18.6,5.4 21.4,12 18.6,18.6 12,21.4 5.4,18.6 2.6,12 5.4,5.4"
+                 fill="none" stroke="var(--accent)" stroke-width="2"/>
+      </svg>
+      <span>rhythr</span>
+      <span class="ver" id="app-ver"></span>
+    </div>
+    <div class="topbar-right">
+      <div id="topbar-info" class="muted"></div>
+      <button class="icon-btn discord" id="btn-discord"
+              title="Join the rhythr Discord server (opens in your browser)"
+              aria-label="Join the rhythr Discord server">
+        <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+          <path fill="currentColor" d="M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0-.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515.0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286zM8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189zm7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189 1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main id="layout">
+    <!-- ─────────── left rail: sources ─────────── -->
+    <aside id="sources">
+      <section class="card" id="card-replay">
+        <div class="card-head">
+          <h2>Replay</h2>
+          <button class="btn small" id="btn-replay">Browse</button>
+        </div>
+        <div class="card-body" id="replay-body">
+          <p class="hint">Drop a <code>.rhr</code>, <code>.sspre</code> or <code>.phxr</code> file anywhere</p>
+        </div>
+      </section>
+
+      <section class="card" id="card-map">
+        <div class="card-head">
+          <h2>Map</h2>
+          <span class="head-actions">
+            <button class="btn small" id="btn-map-dl" hidden>Download</button>
+            <button class="btn small" id="btn-map">Browse</button>
+          </span>
+        </div>
+        <div class="card-body" id="map-body">
+          <p class="hint">Auto-resolved from the replay</p>
+        </div>
+      </section>
+
+      <section class="card" id="card-config">
+        <div class="card-head">
+          <h2>Skin config</h2>
+          <span class="head-actions">
+            <button class="btn small ghost" id="btn-config-clear" hidden>Clear</button>
+            <button class="btn small" id="btn-config">Browse</button>
+          </span>
+        </div>
+        <div class="card-body" id="config-body">
+          <p class="hint">Optional <code>.rhs</code> or the game's <code>config.json</code> (defaults otherwise)</p>
+        </div>
+      </section>
+
+      <section class="card optional" id="card-game">
+        <div class="card-head">
+          <h2>Game</h2>
+          <span class="chip warn" id="game-head-chip" hidden>not connected</span>
+          <span class="head-actions">
+            <button class="btn small" id="btn-game-detect" title="Search your Steam libraries and read the built-in assets from the game">Detect</button>
+            <button class="btn small ghost" id="btn-game-exe" title="Pick the Rhythia executable yourself">Locate…</button>
+          </span>
+        </div>
+        <div class="card-body" id="game-body">
+          <p class="hint">Connect your Rhythia install so built-in skins use the exact textures and colors.</p>
+        </div>
+      </section>
+
+      <section class="card optional" id="card-ghost">
+        <div class="card-head">
+          <h2>Ghost race</h2>
+          <span class="head-actions">
+            <button class="btn small ghost" id="btn-ghost-clear" hidden>Clear</button>
+            <button class="btn small" id="btn-ghost">Browse</button>
+          </span>
+        </div>
+        <div class="card-body" id="ghost-body">
+          <p class="hint">Optional second replay of the same map: the video splits into two side-by-side runs, each with its own HUD and results. Needs the same speed mod; other mods may differ.</p>
+        </div>
+      </section>
+
+      <section class="card optional" id="card-background">
+        <div class="card-head">
+          <h2>Background</h2>
+          <span class="head-actions">
+            <button class="btn small ghost" id="btn-bg-clear" hidden>Clear</button>
+            <button class="btn small" id="btn-bg">Browse</button>
+          </span>
+        </div>
+        <div class="card-body" id="bg-body">
+          <p class="hint">Optional image or video shown behind the gameplay instead of the skin background (videos play muted and looped). The results screen keeps its own look.</p>
+        </div>
+      </section>
+
+      <section class="card optional" id="card-presets">
+        <div class="card-head">
+          <h2>Layout presets</h2>
+        </div>
+        <div class="card-body">
+          <ul id="preset-list"></ul>
+          <div class="row" style="display:flex;gap:6px;margin-top:6px">
+            <input type="text" id="preset-name" placeholder="Preset name" style="flex:1;min-width:0" />
+            <button class="btn small" id="btn-preset-save">Save</button>
+          </div>
+          <p class="hint">Saves the whole look: layout, sizes, hidden elements, meters, skin config, resolution and background.</p>
+        </div>
+      </section>
+
+      <section class="card" id="card-recent" hidden>
+        <div class="card-head"><h2>Recent replays</h2></div>
+        <ul id="recent-list"></ul>
+      </section>
+    </aside>
+
+    <!-- ─────────── center: preview + render ─────────── -->
+    <section id="center">
+      <div id="tools-row">
+      <span id="mode-tools">
+        <button class="btn small accent" id="btn-autoplay" title="Render a map with a synthetic cursor: no replay needed">Autoplay</button>
+      </span>
+      <span id="preview-tools" hidden>
+        <button class="btn small accent" id="btn-analyze" hidden title="Open the Analyze window: full-size replay, slow motion, overlays and stats">Analyze</button>
+        <button class="btn small" id="btn-kit" title="Design your own note from parts: add, cut, depth, glass, effects; one .rhs for rhythr and the game">Note Designer</button>
+        <span class="tool-sep" aria-hidden="true"></span>
+        <button class="btn small ghost" id="btn-edit-hud" title="Drag any HUD element where you want it. Positions save automatically and apply to every render">Edit HUD</button>
+        <button class="btn small ghost" id="btn-hud-undo" hidden title="Undo the last layout change (Ctrl+Z)">Undo</button>
+        <button class="btn small ghost" id="btn-hud-redo" hidden title="Redo an undone layout change (Ctrl+Y)">Redo</button>
+        <button class="btn small ghost" id="btn-hud-grid" hidden title="Snap grid for the HUD editor">Grid: Off</button>
+        <button class="btn small ghost" id="btn-hud-reset" hidden title="Put every HUD element (meters included) back to its standard position and size. Visibility and the meters' size sliders stay as they are">Reset layout</button>
+      <span id="thumb-wrap">
+        <button class="btn small" id="btn-frame" title="Save a shareable score card (PNG) of this run">Save thumbnail ▾</button>
+        <div id="thumb-menu" hidden>
+          <button data-w="1200" data-h="630">Discord<small>1200 × 630</small></button>
+          <button data-w="1280" data-h="720">YouTube<small>1280 × 720</small></button>
+          <button data-w="1080" data-h="1920">TikTok / Shorts<small>1080 × 1920</small></button>
+          <button data-w="1080" data-h="1080">Square<small>1080 × 1080</small></button>
+        </div>
+      </span>
+      </span>
+      </div>
+      <div id="preview-wrap">
+        <div id="autoplay-picker" hidden role="dialog" aria-label="Exported maps">
+          <div class="ap-head">
+            <h3>Exported maps</h3>
+            <span class="ap-actions">
+              <button class="btn small" id="ap-file" type="button" title="Use any map file for Autoplay: .sspm, .rhm, .phxm or objects.phxmo">Choose a map file…</button>
+              <button class="btn small ghost" id="ap-howto" type="button">How do I export?</button>
+              <button class="btn small ghost" id="ap-open" type="button">Open folder</button>
+              <button class="btn small ghost" id="ap-refresh" type="button">Refresh</button>
+              <button class="btn small ghost" id="ap-choose" type="button" title="Pick the export folder yourself (for unusual installs)">Choose folder</button>
+            </span>
+            <span class="ap-path" id="ap-path"></span>
+          </div>
+          <div class="ap-howto" id="ap-howto-text" hidden>
+            In the game, right-click a map in the song list and choose <b>Export</b>. The <code>.rhm</code> lands in the folder above and shows up here within a second, no restart needed.
+            <ol><li>Right-click the map</li><li>Export</li><li>Come back here, it is in the list</li></ol>
+          </div>
+          <div class="ap-search"><input type="text" id="ap-search" placeholder="Search title, artist or mapper" aria-label="Search maps" spellcheck="false" /></div>
+          <div class="ap-loaded" id="ap-loaded" hidden></div>
+          <div class="ap-list" id="ap-list"></div>
+          <div class="ap-empty" id="ap-empty" hidden>No exported maps yet. In the game, right-click a map and choose Export; it appears here on its own. Any other map file works too: press Choose a map file, or drop it here.</div>
+          <div class="ap-foot"><span id="ap-count"></span><span>Newest first · Enter picks the first · Esc closes</span></div>
+        </div>
+        <div id="dropzone">
+          <svg viewBox="0 0 24 24" width="44" height="44" aria-hidden="true">
+            <polygon points="12,2.6 18.6,5.4 21.4,12 18.6,18.6 12,21.4 5.4,18.6 2.6,12 5.4,5.4"
+                     fill="none" stroke="currentColor" stroke-width="1.4"/>
+            <path d="M12 7.5v6.2m0 0-2.6-2.6m2.6 2.6 2.6-2.6" fill="none"
+                  stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <div id="drop-start">
+            <p><strong>Drop a replay to get started</strong></p>
+            <p class="muted">.rhr / .sspre / .phxr replay &nbsp;·&nbsp; .sspm / .rhm / .phxm map &nbsp;·&nbsp; .rhs or config.json skin</p>
+            <button class="btn small" id="btn-drop-open" type="button">Choose a replay…</button>
+          </div>
+          <div id="drop-needmap" hidden>
+            <p><strong>This replay needs its map</strong></p>
+            <p class="muted" id="drop-needmap-text"></p>
+            <button class="btn small" id="btn-drop-map" type="button">Choose the map…</button>
+          </div>
+        </div>
+        <img id="preview-img" alt="" hidden />
+        <div id="preview-msg" hidden></div>
+      </div>
+
+      <div id="scrub-row" hidden>
+        <span id="scrub-time" class="mono">0:00</span>
+        <canvas id="scrubber" height="46"></canvas>
+        <span id="scrub-len" class="mono">0:00</span>
+      </div>
+      <div id="clip-row" hidden>
+        <button class="btn small" id="btn-clip-in" title="Clip starts at the playhead">Set start</button>
+        <button class="btn small" id="btn-clip-out" title="Clip ends at the playhead">Set end</button>
+        <input type="text" id="clip-in" class="mono" inputmode="decimal" spellcheck="false"
+               style="width:6.4rem" aria-label="Clip start"
+               title="Clip start as mm:ss.ms. Type it, or nudge with ↑ / ↓ (one frame, Shift = one second)" />
+        <span class="muted" aria-hidden="true">-</span>
+        <input type="text" id="clip-out" class="mono" inputmode="decimal" spellcheck="false"
+               style="width:6.4rem" aria-label="Clip end"
+               title="Clip end as mm:ss.ms. Type it, or nudge with ↑ / ↓ (one frame, Shift = one second)" />
+        <span id="clip-label" class="mono muted" title="Clip length"></span>
+        <button class="btn small ghost" id="btn-clip-clear" hidden title="Render the full run again">✕</button>
+        <span style="flex:1"></span>
+        <span id="clip-suggest"></span>
+        <input type="text" id="clip-mark-name" placeholder="name this range" style="width:8.5rem" hidden />
+        <button class="btn small ghost" id="btn-clip-save" hidden title="Save this range so it survives the next one and the next session">Save range</button>
+      </div>
+      <div id="clip-marks" hidden></div>
+
+      <div id="render-bar">
+        <button class="btn primary" id="btn-render" disabled>Render video</button>
+        <button class="btn danger" id="btn-cancel" hidden>Cancel</button>
+        <div id="render-status">
+          <div id="render-progress-track" hidden><div id="render-progress-fill"></div></div>
+          <div id="render-text" class="muted">Load a replay to render</div>
+          <div id="render-target" class="muted mono" hidden></div>
+        </div>
+        <button class="btn ghost" id="btn-open-out" hidden>Show file</button>
+      </div>
+    </section>
+
+    <!-- ─────────── right: settings ─────────── -->
+    <aside id="settings">
+      <nav id="tabs">
+        <button class="tab" data-tab="autoplay" id="tab-btn-autoplay" hidden>Autoplay</button>
+        <button class="tab active" data-tab="output">Output</button>
+        <button class="tab" data-tab="hud">HUD</button>
+      </nav>
+
+      <div class="tab-page" id="tab-autoplay" hidden>
+        <div class="field">
+          <span>Aim</span>
+          <div class="seg" role="group" aria-label="Aim">
+            <button type="button" id="ap-aim-centre" class="on">Centre</button>
+            <button type="button" id="ap-aim-flow">Flow</button>
+          </div>
+          <span class="sub" id="ap-aim-hint">Through the centre of every note. In a stream the speed stays steady and a back-and-forth loops, but a corner is turned on the note itself.</span>
+        </div>
+        <div class="field">
+          <span>Movement</span>
+          <div class="seg" role="group" aria-label="Movement">
+            <button type="button" id="ap-movement-normal">Normal</button>
+            <button type="button" id="ap-movement-dance" class="on">Cursor dance</button>
+          </div>
+          <span class="sub" id="ap-movement-hint">One round line through the notes, swung wide: the farther the next note and the more time, the wider the arc, and a straight row of jumps is woven through from side to side. Same spot with time: a boomerang out and back. Never a jump, never a spike on a note.</span>
+        </div>
+        <label class="field" id="ap-dance-field">
+          <span>Dance amount <em id="ap-dance-val" class="mono">medium</em></span>
+          <input type="range" id="ap-dance" min="1" max="3" step="1" value="2" />
+          <span class="sub">How wide the arcs and boomerangs get when there is time. Close notes always stay almost straight, whatever this says.</span>
+        </label>
+        <label class="field">
+          <span>Rest in the centre after <em id="ap-rest-val" class="mono">4.5 s</em></span>
+          <input type="range" id="ap-rest" min="2" max="8" step="0.5" value="4.5" />
+          <span class="sub" id="ap-rest-hint">Real seconds without a note. With a speed mod the map time is divided by it, so the feel stays the same.</span>
+        </label>
+        <div class="field">
+          <span>Speed mod</span>
+          <select id="ap-speed"></select>
+          <span class="sub">Song, approach and the cursor all follow it, like the game's own speed mod.</span>
+        </div>
+        <div class="field">
+          <span>Banner</span>
+          <div class="seg" role="group" aria-label="Banner">
+            <button type="button" id="ap-banner-on" class="on">On</button>
+            <button type="button" id="ap-banner-off">Off</button>
+          </div>
+          <span class="sub" id="ap-banner-hint">The AUTOPLAY ticker runs across the top of the video.</span>
+        </div>
+        <div class="ap-fixed"><span>Player name</span><span class="mono">Autoplay</span></div>
+        <div class="ap-fixed"><span>Accuracy</span><span class="mono">100.00%, full combo</span></div>
+        <div class="ap-note" id="ap-note" hidden></div>
+        <div class="ap-note"><b>Marked as autoplay.</b> Every autoplay render carries a metadata tag in its file. The banner across the top is yours to keep or drop.</div>
+      </div>
+
+      <div class="tab-page" id="tab-output">
+        <div class="field">
+          <span>Resolution</span>
+          <select id="set-res">
+            <option value="1280x720">1280 × 720</option>
+            <option value="1920x1080" selected>1920 × 1080</option>
+            <option value="2560x1440">2560 × 1440</option>
+            <option value="3840x2160">3840 × 2160</option>
+            <option value="1080x1920">1080 × 1920 (vertical)</option>
+            <option value="720x1280">720 × 1280 (vertical)</option>
+            <option value="custom">Custom…</option>
+          </select>
+          <div class="row" id="res-custom" hidden>
+            <input type="text" id="set-res-w" class="mono" inputmode="numeric" spellcheck="false"
+                   aria-label="Width" title="Width in pixels (320-7680, rounded to a multiple of 4 so the colour conversion stays on the GPU)" />
+            <span class="sub" style="align-self:center">×</span>
+            <input type="text" id="set-res-h" class="mono" inputmode="numeric" spellcheck="false"
+                   aria-label="Height" title="Height in pixels (240-4320, rounded to an even number)" />
+          </div>
+        </div>
+        <div class="field">
+          <span>Frame rate</span>
+          <select id="set-fps">
+            <option value="30">30 fps</option>
+            <option value="60" selected>60 fps</option>
+            <option value="120">120 fps</option>
+            <option value="custom">Custom…</option>
+          </select>
+          <input type="text" id="set-fps-custom" class="mono" inputmode="numeric" spellcheck="false"
+                 aria-label="Frames per second" title="Frames per second (24-240)" hidden />
+        </div>
+        <label class="field">
+          <span>Quality <em id="quality-val" class="mono">70</em></span>
+          <input type="range" id="set-quality" min="0" max="100" step="5" value="70" />
+          <span class="sub" id="quality-hint">Recommended. Good for YouTube.</span>
+        </label>
+        <label class="field">
+          <span>Target file size</span>
+          <select id="set-targetsize">
+            <option value="0" selected>No limit (use Quality)</option>
+            <option value="10">10 MB</option>
+            <option value="25">25 MB</option>
+            <option value="50">50 MB</option>
+            <option value="100">100 MB</option>
+            <option value="500">500 MB</option>
+          </select>
+          <span class="sub" id="targetsize-note">Aims the encoder at a size instead of a quality level, for somewhere with an upload limit. Frames reach the encoder in one pass, so it lands near the target rather than exactly on it, and it aims a little under on purpose. Overrides Quality while it is set.</span>
+        </label>
+        <label class="field">
+          <span>Encoder</span>
+          <select id="set-encoder">
+            <option value="auto" selected>Auto (fastest available)</option>
+          </select>
+          <span class="sub" id="encoder-note" hidden></span>
+        </label>
+        <label class="field">
+          <span>Speed preset</span>
+          <select id="set-preset">
+            <option value="ultrafast">Ultrafast</option>
+            <option value="superfast">Superfast</option>
+            <option value="veryfast" selected>Very fast</option>
+            <option value="faster">Faster</option>
+            <option value="fast">Fast</option>
+            <option value="medium">Medium</option>
+            <option value="slow">Slow</option>
+            <option value="slower">Slower</option>
+            <option value="veryslow">Very slow</option>
+          </select>
+          <span class="sub">A slower preset encodes longer and writes a smaller file at the same quality. This now reaches the hardware encoders too: it used to configure x264 alone, and did nothing on NVENC or Quick Sync.</span>
+        </label>
+        <label class="field">
+          <span>Motion blur</span>
+          <select id="set-mblur">
+            <option value="0" selected>Off</option>
+            <option value="1">Light</option>
+            <option value="2">Strong</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>Playback speed</span>
+          <select id="set-outspeed">
+            <option value="0.1">0.1x (ten times as long)</option>
+            <option value="0.25">0.25x (four times as long)</option>
+            <option value="0.5">0.5x (twice as long)</option>
+            <option value="0.75">0.75x</option>
+            <option value="1" selected>1x (as played)</option>
+            <option value="1.5">1.5x</option>
+            <option value="2">2x (half as long)</option>
+            <option value="4">4x (a quarter as long)</option>
+          </select>
+          <span class="sub">How fast the video plays the run back. Slow motion draws more frames from the same run, so it takes proportionally longer to render, and the music is slowed with it. The run's own speed mod is a separate thing and is always applied on top of this.</span>
+        </label>
+        <div class="field">
+          <span>Soundtrack</span>
+          <div class="row">
+            <input type="text" id="set-audio" placeholder="The map's own audio" readonly />
+            <button class="btn small" id="btn-audio">…</button>
+            <button class="btn small ghost" id="btn-audio-clear" hidden>Clear</button>
+          </div>
+          <span class="check" id="audio-ownspeed-row" hidden><input type="checkbox" id="set-audio-ownspeed" /> Keep this track at its own speed</span>
+          <span class="sub" id="audio-note">Use a different file instead of the map's audio. Needed for maps whose file stores only the song's name, which otherwise render silent. Leave the box unticked when the file is the map's song (it then follows the run's speed mod, as the game does); tick it when it is a replacement soundtrack that should play unaltered.</span>
+        </div>
+        <label class="field">
+          <span>Speed-mod pitch</span>
+          <select id="set-pitch">
+            <option value="auto" selected>Follow the replay</option>
+            <option value="pitched">Pitched (shifts with the speed)</option>
+            <option value="locked">Locked (tempo only)</option>
+          </select>
+          <span class="sub">What a speed mod does to the song, mirroring the game's own Pitch Lock toggle. Replays from Release 41 onwards record the player's choice and "Follow the replay" uses it; older replays were always pitched. Only audible on runs with a speed mod.</span>
+        </label>
+        <label class="field">
+          <span>Music volume <em id="musicvol-val" class="mono">100%</em></span>
+          <input type="range" id="set-musicvol" min="0" max="150" step="5" value="100" />
+        </label>
+        <label class="field">
+          <span>Hit sounds <em id="hitvol-val" class="mono">50%</em></span>
+          <input type="range" id="set-hitvol" min="0" max="150" step="5" value="50" />
+          <select id="set-hitsound" style="margin-top:4px">
+            <option value="default" selected>Default (the game's hit sound)</option>
+            <option value="bass">Bass</option>
+            <option value="creamy">Creamy</option>
+            <option value="pick">Pick</option>
+            <option value="vulnus">Vulnus</option>
+            <option value="__custom">Choose a file…</option>
+          </select>
+          <button class="btn small ghost" id="btn-hitsound-play" style="margin-top:4px" title="Play the selected hit sound">▶ Preview sound</button>
+          <span class="sub">Hit/miss sounds at the exact hit times. The named packs are the game's own alternatives; a chosen file can be any audio your ffmpeg reads. Needs the game connected for the built-ins. 0% = off.</span>
+        </label>
+        <label class="field">
+          <span>Results screen</span>
+          <select id="set-results">
+            <option value="0">Off</option>
+            <option value="4" selected>4 seconds</option>
+            <option value="6">6 seconds</option>
+            <option value="10">10 seconds</option>
+          </select>
+          <span class="sub" id="results-note" hidden></span>
+        </label>
+        <div class="field">
+          <span>Output folder</span>
+          <div class="row">
+            <input type="text" id="set-outdir" placeholder="Videos folder" readonly />
+            <button class="btn small" id="btn-outdir">…</button>
+          </div>
+        </div>
+        <label class="field">
+          <span>File name</span>
+          <input type="text" id="set-filename" placeholder="Player - Song.mp4" />
+        </label>
+        <details id="advanced">
+          <summary>Advanced</summary>
+          <label class="field">
+            <span>Interface size <em id="uiscale-val" class="mono">100%</em></span>
+            <input type="range" id="set-uiscale" min="80" max="160" step="5" value="100" />
+            <span class="sub">Size of this window's text and panels: Ctrl+= larger, Ctrl+- smaller, Ctrl+0 back to 100%. Does not affect the render.</span>
+          </label>
+          <label class="field">
+            <span>ffmpeg path</span>
+            <input type="text" id="set-ffmpeg" placeholder="bundled / PATH" />
+          </label>
+          <label class="field">
+            <span class="check"><input type="checkbox" id="set-tcpfeed" /> Fast frame transport</span>
+            <span class="sub">Sends frames to the encoder over a local connection instead of a pipe. Worth up to a third of the render time on a fast graphics card, nothing on a slow one. Checked before it is used and quietly skipped if your ffmpeg cannot do it.</span>
+          </label>
+          <div class="field">
+            <span>Write size</span>
+            <div class="row">
+              <select id="set-socket-chunk"
+                      title="How much of each frame is handed over per write. 256 KiB was at or near the fastest at every output size measured">
+                <option value="64">64 KiB</option>
+                <option value="256">256 KiB (recommended)</option>
+                <option value="1024">1 MiB</option>
+                <option value="0">Whole frame</option>
+              </select>
+              <button class="btn small" id="btn-bench-transport"
+                      title="Try every way of handing frames to the encoder and keep the fastest one for this machine">Measure fastest</button>
+            </div>
+            <span class="sub" id="bench-note">Pick one yourself, or let rhythr measure. Measuring takes about ten seconds and keeps its result, including across updates. It measures the transport alone (nothing rendered, nothing encoded), so its number is far above real render speed, and it only changes your choice when something is faster by more than the measurement can be wrong by.</span>
+          </div>
+          <div class="field">
+            <span>Diagnostics</span>
+            <div class="row">
+              <button class="btn small" id="btn-diagnostics"
+                      title="Write a text file describing this build, your ffmpeg and encoders, your GPU and what is loaded (everything a bug report needs)">Save to file…</button>
+              <button class="btn small" id="btn-diagnostics-copy"
+                      title="Put the same report on the clipboard, ready to paste into a bug report">Copy</button>
+            </div>
+            <span class="sub" id="diagnostics-note">No personal data: home folders are shortened to ~ and only file names are listed.</span>
+          </div>
+        </details>
+      </div>
+
+      <div class="tab-page" id="tab-hud" hidden>
+        <div class="hud-note muted">
+          Overrides sit on top of the skin config and are saved for every
+          future render. <span class="dot mod"></span> = differs from config.
+        </div>
+        <div id="hud-groups"></div>
+        <button class="btn ghost wide" id="btn-hud-config-reset">Reset all to config</button>
+      </div>
+    </aside>
+  </main>
+
+  <div id="update-banner" hidden>
+    <span id="update-text"></span>
+    <button class="btn small primary" id="btn-update">Install &amp; restart</button>
+    <button class="btn small ghost" id="btn-update-later">Later</button>
+  </div>
+  <div id="drop-overlay" hidden><span>Drop to load</span></div>
+  <script src="app.js"></script>
+</body>
+</html>
