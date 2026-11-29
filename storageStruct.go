@@ -28,6 +28,15 @@ const (
 	ONLINE
 )
 
+// clientPacket binds an AV packet to the epoch of the puller connection that
+// produced it. Sessions use the epoch to reject data generated before a
+// reconnect (a new connection starts a new epoch) and to re-arm the keyframe
+// gate so a fresh session never starts from a partial GOP.
+type clientPacket struct {
+	epoch uint64
+	pkt   *av.Packet
+}
+
 // Default stream errors
 var (
 	Success                         = "success"
@@ -44,6 +53,10 @@ var (
 	ErrorStreamChannelCodecNotFound = errors.New("stream channel codec not ready, possible stream offline")
 	ErrorStreamsLen0                = errors.New("streams len zero")
 	ErrorStreamUnauthorized         = errors.New("stream request unauthorized")
+	ErrorPlayBadRequest             = errors.New("play request invalid: stream url and sdp offer are required")
+	ErrorSessionNotFound            = errors.New("play session not found or already stopped")
+	ErrorMuxerCreate                = errors.New("create webrtc session failed")
+	ErrorMuxerNegotiate             = errors.New("webrtc sdp negotiation failed")
 )
 
 // StorageST main storage struct
@@ -73,6 +86,8 @@ type StreamST struct {
 	InsecureSkipVerify bool   `json:"insecure_skip_verify,omitempty" groups:"api,config"`
 	Audio              bool   `json:"audio,omitempty" groups:"api,config"`
 	runLock            bool
+	runnerActive       bool
+	epoch              uint64
 	codecs             []av.CodecData
 	sdp                []byte
 	signals            chan int
@@ -80,11 +95,17 @@ type StreamST struct {
 	ack                time.Time
 }
 
-// ClientST client storage section
+// ClientST client storage section.
+//
+// Every playback session owns exactly one ClientST and therefore exactly one
+// pair of packet channels: two sessions can never share a receive channel.
+// The epoch field records the puller connection epoch the client was created
+// against and is used together with clientPacket.epoch to drop stale data.
 type ClientST struct {
 	mode              int
+	epoch             uint64
 	signals           chan int
-	outgoingAVPacket  chan *av.Packet
+	outgoingAVPacket  chan clientPacket
 	outgoingRTPPacket chan *[]byte
 	socket            net.Conn
 }

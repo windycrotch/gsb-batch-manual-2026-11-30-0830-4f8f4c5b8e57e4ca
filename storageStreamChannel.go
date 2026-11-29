@@ -23,6 +23,7 @@ func (obj *StorageST) StreamChannelUnlock(streamID string) {
 	defer obj.mutex.Unlock()
 	if streamTmp, ok := obj.Streams[streamID]; ok {
 		streamTmp.runLock = false
+		streamTmp.runnerActive = false
 		obj.Streams[streamID] = streamTmp
 	}
 }
@@ -87,7 +88,7 @@ func (obj *StorageST) StreamChannelCodecs(streamID string) ([]av.CodecData, erro
 			return ret, err
 		}
 
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(codecPollInterval)
 	}
 	return nil, ErrorStreamChannelCodecNotFound
 }
@@ -102,8 +103,56 @@ func (obj *StorageST) StreamChannelStatus(key string, val int) {
 	}
 }
 
-// StreamChannelCast broadcast stream
-func (obj *StorageST) StreamChannelCast(key string, val *av.Packet) {
+// StreamChannelBumpEpoch starts a new puller epoch and invalidates any codec
+// data cached from the previous connection. Reconnect loops call it right
+// after a fresh connection is established, guaranteeing that data produced by
+// the new connection is distinguishable from data buffered before the
+// reconnect. Packets of the dead connection still sitting in client buffers
+// are drained here, and every client is moved onto the new epoch, so a
+// reconnect can never flush stale frames into a surviving session.
+func (obj *StorageST) StreamChannelBumpEpoch(streamID string) uint64 {
+	obj.mutex.Lock()
+	defer obj.mutex.Unlock()
+	tmp, ok := obj.Streams[streamID]
+	if !ok {
+		return 0
+	}
+	tmp.epoch++
+	tmp.codecs = nil
+	tmp.sdp = nil
+	for cid, client := range tmp.clients {
+		// Non-blocking drain: the lock held here is the same lock Cast takes
+		// to enqueue, so no sender can race the drain.
+		for {
+			select {
+			case <-client.outgoingAVPacket:
+			default:
+				client.epoch = tmp.epoch
+				tmp.clients[cid] = client
+				goto drained
+			}
+		}
+	drained:
+	}
+	obj.Streams[streamID] = tmp
+	return tmp.epoch
+}
+
+// StreamChannelEpoch returns the stream's current puller epoch.
+func (obj *StorageST) StreamChannelEpoch(streamID string) (uint64, bool) {
+	obj.mutex.RLock()
+	defer obj.mutex.RUnlock()
+	tmp, ok := obj.Streams[streamID]
+	if !ok {
+		return 0, false
+	}
+	return tmp.epoch, true
+}
+
+// StreamChannelCast broadcast stream. Every packet is tagged with the current
+// puller epoch so sessions surviving a reconnect can discard packets that
+// predate the new connection.
+func (obj *StorageST) StreamChannelCast(key string, epoch uint64, val *av.Packet) {
 	obj.mutex.Lock()
 	defer obj.mutex.Unlock()
 	if tmp, ok := obj.Streams[key]; ok {
@@ -113,7 +162,7 @@ func (obj *StorageST) StreamChannelCast(key string, val *av.Packet) {
 					continue
 				}
 				if len(i2.outgoingAVPacket) < 1000 {
-					i2.outgoingAVPacket <- val
+					i2.outgoingAVPacket <- clientPacket{epoch: epoch, pkt: val}
 				} else if len(i2.signals) < 10 {
 					i2.signals <- SignalStreamStop
 				}
@@ -170,7 +219,7 @@ func (obj *StorageST) StreamChannelSDP(streamID string) ([]byte, error) {
 		if len(tmp.sdp) > 0 {
 			return tmp.sdp, nil
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(codecPollInterval)
 	}
 	return nil, ErrorStreamNotFound
 }
@@ -185,7 +234,38 @@ func (obj *StorageST) StreamChannelAdd(uuid string, val StreamST) error {
 	obj.Streams[uuid] = val
 	if !val.OnDemand {
 		val.runLock = true
+		val.runnerActive = true
+		obj.Streams[uuid] = val
 		go StreamServerRunStreamDo(uuid)
 	}
 	return nil
+}
+
+// EnsureRunner guarantees exactly one puller goroutine is active for an
+// on-demand stream. Concurrent play requests for the same stream race here and
+// only the winner starts the goroutine; the others simply observe it.
+func (obj *StorageST) EnsureRunner(uuid string) error {
+	obj.mutex.Lock()
+	defer obj.mutex.Unlock()
+	val, ok := obj.Streams[uuid]
+	if !ok {
+		return ErrorStreamNotFound
+	}
+	if !val.runnerActive {
+		val.runnerActive = true
+		val.runLock = true
+		obj.Streams[uuid] = val
+		go StreamServerRunStreamDo(uuid)
+	}
+	return nil
+}
+
+// RunnerActive reports whether the stream's puller goroutine is running.
+func (obj *StorageST) RunnerActive(uuid string) bool {
+	obj.mutex.RLock()
+	defer obj.mutex.RUnlock()
+	if tmp, ok := obj.Streams[uuid]; ok {
+		return tmp.runnerActive
+	}
+	return false
 }

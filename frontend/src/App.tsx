@@ -3,13 +3,18 @@ import WebRtcPlayer from "./WebRtcPlayer";
 
 function App() {
   const [url, setUrl] = useState("");
+  // Bumped on every submit, including repeated submits of the same URL. It is
+  // part of the player's React key, so each click on 播放 deterministically
+  // unmounts the old session (full backend Stop in the effect cleanup) and
+  // mounts a fresh one instead of being swallowed by a same-value state set.
+  const [playNonce, setPlayNonce] = useState(0);
 
   return (
     <div
       id="App"
       className="flex flex-col items-center justify-center gap-4 w-screen h-screen">
       <div className="w-2/3">
-        <WebRtcPlayer url={url} />
+        {url && <WebRtcPlayer key={`${url}#${playNonce}`} url={url} />}
       </div>
       <form
         id="myForm"
@@ -17,7 +22,11 @@ function App() {
           e.preventDefault();
           const formData = new FormData(e.currentTarget);
           const newUrl = formData.get("url") as string;
+          if (!newUrl) {
+            return;
+          }
           setUrl(newUrl);
+          setPlayNonce((n) => n + 1);
         }}>
         <input
           id="name"

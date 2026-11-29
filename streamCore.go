@@ -9,14 +9,76 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
+// Timing knobs. They are variables so tests can shrink the otherwise 20s
+// timeouts without changing production behavior.
+var (
+	codecPollInterval      = 50 * time.Millisecond
+	streamKeyFrameTimeout  = 20 * time.Second
+	streamClientCheckEvery = 20 * time.Second
+	streamReconnectDelay   = 2 * time.Second
+	sessionNoVideoTimeout  = 10 * time.Second
+)
+
+// RTSPClient is the subset of the rtspv2 client the stream core depends on.
+// Abstracting it lets tests inject a fake puller instead of opening a real
+// RTSP socket.
+type RTSPClient interface {
+	Close() error
+	GetWaitCodec() bool
+	GetCodecData() []av.CodecData
+	GetSDPRaw() []byte
+	Signals() chan int
+	OutgoingProxyQueue() chan *[]byte
+	OutgoingPacketQueue() chan *av.Packet
+}
+
+// rtspClientAdapter wraps the concrete rtspv2 client behind RTSPClient.
+type rtspClientAdapter struct {
+	c *rtspv2.RTSPClient
+}
+
+func (a *rtspClientAdapter) Close() error {
+	a.c.Close()
+	return nil
+}
+func (a *rtspClientAdapter) GetWaitCodec() bool           { return a.c.WaitCodec }
+func (a *rtspClientAdapter) GetCodecData() []av.CodecData { return a.c.CodecData }
+func (a *rtspClientAdapter) GetSDPRaw() []byte            { return a.c.SDPRaw }
+func (a *rtspClientAdapter) Signals() chan int            { return a.c.Signals }
+func (a *rtspClientAdapter) OutgoingProxyQueue() chan *[]byte {
+	return a.c.OutgoingProxyQueue
+}
+func (a *rtspClientAdapter) OutgoingPacketQueue() chan *av.Packet {
+	return a.c.OutgoingPacketQueue
+}
+
+// streamDialer opens one puller connection for a stream. Tests replace it
+// with a fake; production uses the RTSP dialer.
+var streamDialer = defaultRTSPDialer
+
+func defaultRTSPDialer(opt StreamST) (RTSPClient, error) {
+	c, err := rtspv2.Dial(rtspv2.RTSPClientOptions{
+		URL:                opt.URL,
+		InsecureSkipVerify: opt.InsecureSkipVerify,
+		DisableAudio:       !opt.Audio,
+		DialTimeout:        3 * time.Second,
+		ReadWriteTimeout:   5 * time.Second,
+		Debug:              opt.Debug,
+		OutgoingProxy:      true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &rtspClientAdapter{c: c}, nil
+}
+
 // StreamServerRunStreamDo stream run do mux
 func StreamServerRunStreamDo(streamID string) {
-	var status int
 	defer func() {
-		//TODO fix it no need unlock run if delete stream
-		if status != 2 {
-			Storage.StreamChannelUnlock(streamID)
-		}
+		// However the loop ends (stop signal, no clients, stream deleted), the
+		// goroutine is gone: release the runner slot so a later play can start
+		// a fresh puller. Unlock on a missing stream is a safe no-op.
+		Storage.StreamChannelUnlock(streamID)
 	}()
 	for {
 		baseLogger := log.WithFields(logrus.Fields{
@@ -39,7 +101,7 @@ func StreamServerRunStreamDo(streamID string) {
 			}).Infoln("Stop stream no client")
 			return
 		}
-		status, err = StreamServerRunStream(streamID, opt)
+		status, err := StreamServerRunStream(streamID, opt)
 		if status > 0 {
 			baseLogger.WithFields(logrus.Fields{
 				"call": "StreamServerRunStream",
@@ -51,37 +113,41 @@ func StreamServerRunStreamDo(streamID string) {
 				"call": "Restart",
 			}).Errorln("Stream error restart stream", err)
 		}
-		time.Sleep(2 * time.Second)
+		time.Sleep(streamReconnectDelay)
 
 	}
 }
 
 // StreamServerRunStream core stream
 func StreamServerRunStream(streamID string, opt *StreamST) (int, error) {
-	keyTest := time.NewTimer(20 * time.Second)
-	checkClients := time.NewTimer(20 * time.Second)
+	keyTest := time.NewTimer(streamKeyFrameTimeout)
+	checkClients := time.NewTimer(streamClientCheckEvery)
 	var start bool
 	var fps int
 	var preKeyTS = time.Duration(0)
 	var Seq []*av.Packet
-	RTSPClient, err := rtspv2.Dial(rtspv2.RTSPClientOptions{URL: opt.URL, InsecureSkipVerify: opt.InsecureSkipVerify, DisableAudio: !opt.Audio, DialTimeout: 3 * time.Second, ReadWriteTimeout: 5 * time.Second, Debug: opt.Debug, OutgoingProxy: true})
+	conn, err := streamDialer(*opt)
 	if err != nil {
 		return 0, err
 	}
+	// A new physical connection starts a new epoch. All codecs cached from
+	// the previous connection are dropped at the same time, so a session that
+	// survives the reconnect cannot negotiate or render against stale data.
+	epoch := Storage.StreamChannelBumpEpoch(streamID)
 	Storage.StreamChannelStatus(streamID, ONLINE)
 	defer func() {
-		RTSPClient.Close()
+		conn.Close()
 		Storage.StreamChannelStatus(streamID, OFFLINE)
 	}()
 	var WaitCodec bool
 	/*
 		Example wait codec
 	*/
-	if RTSPClient.WaitCodec {
+	if conn.GetWaitCodec() {
 		WaitCodec = true
 	} else {
-		if len(RTSPClient.CodecData) > 0 {
-			Storage.StreamChannelCodecsUpdate(streamID, RTSPClient.CodecData, RTSPClient.SDPRaw)
+		if len(conn.GetCodecData()) > 0 {
+			Storage.StreamChannelCodecsUpdate(streamID, conn.GetCodecData(), conn.GetSDPRaw())
 		}
 	}
 	log.WithFields(logrus.Fields{
@@ -89,6 +155,7 @@ func StreamServerRunStream(streamID string, opt *StreamST) (int, error) {
 		"stream": streamID,
 		"func":   "StreamServerRunStream",
 		"call":   "Start",
+		"epoch":  epoch,
 	}).Infoln("Success connection RTSP")
 	var ProbeCount int
 	var ProbeFrame int
@@ -100,7 +167,7 @@ func StreamServerRunStream(streamID string, opt *StreamST) (int, error) {
 			if opt.OnDemand && !Storage.ClientHas(streamID) {
 				return 1, ErrorStreamNoClients
 			}
-			checkClients.Reset(20 * time.Second)
+			checkClients.Reset(streamClientCheckEvery)
 		//Check stream send key
 		case <-keyTest.C:
 			return 0, ErrorStreamNoVideo
@@ -115,30 +182,30 @@ func StreamServerRunStream(streamID string, opt *StreamST) (int, error) {
 				return 1, ErrorStreamNoClients
 			}
 		//Read rtsp signals
-		case signals := <-RTSPClient.Signals:
+		case signals := <-conn.Signals():
 			switch signals {
 			case rtspv2.SignalCodecUpdate:
-				Storage.StreamChannelCodecsUpdate(streamID, RTSPClient.CodecData, RTSPClient.SDPRaw)
+				Storage.StreamChannelCodecsUpdate(streamID, conn.GetCodecData(), conn.GetSDPRaw())
 				WaitCodec = false
 			case rtspv2.SignalStreamRTPStop:
 				return 0, ErrorStreamStopRTSPSignal
 			}
-		case packetRTP := <-RTSPClient.OutgoingProxyQueue:
+		case packetRTP := <-conn.OutgoingProxyQueue():
 			Storage.StreamChannelCastProxy(streamID, packetRTP)
-		case packetAV := <-RTSPClient.OutgoingPacketQueue:
+		case packetAV := <-conn.OutgoingPacketQueue():
 			if WaitCodec {
 				continue
 			}
 
 			if packetAV.IsKeyFrame {
-				keyTest.Reset(20 * time.Second)
+				keyTest.Reset(streamKeyFrameTimeout)
 				if preKeyTS > 0 {
 					Seq = []*av.Packet{}
 				}
 				preKeyTS = packetAV.Time
 			}
 			Seq = append(Seq, packetAV)
-			Storage.StreamChannelCast(streamID, packetAV)
+			Storage.StreamChannelCast(streamID, epoch, packetAV)
 			/*
 			   HLS LL Test
 			*/

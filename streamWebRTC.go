@@ -1,85 +1,34 @@
 package main
 
 import (
-	"time"
-
+	"github.com/deepch/vdk/av"
 	webrtc "github.com/deepch/vdk/format/webrtcv3"
-	"github.com/sirupsen/logrus"
 )
 
-// ServerStreamWebRTC stream video over WebRTC
-func ServerStreamWebRTC(uuid string, data string) string {
-	logger := log.WithFields(logrus.Fields{
-		"module": "http_webrtc",
-		"stream": uuid,
-		"func":   "ServerStreamWebRTC",
+// webMuxerAdapter adapts the concrete vdk webrtc muxer to the webMuxer
+// interface used by the session layer.
+type webMuxerAdapter struct {
+	m *webrtc.Muxer
+}
+
+func newWebRTCMuxer() *webrtc.Muxer {
+	return webrtc.NewMuxer(webrtc.Options{
+		ICEServers:    Storage.ServerICEServers(),
+		ICEUsername:   Storage.ServerICEUsername(),
+		ICECredential: Storage.ServerICECredential(),
+		PortMin:       Storage.ServerWebRTCPortMin(),
+		PortMax:       Storage.ServerWebRTCPortMax(),
 	})
+}
 
-	if !Storage.StreamChannelExist(uuid) {
-		var stream StreamST
-		stream.URL = uuid
-		err := Storage.StreamChannelAdd(uuid, stream)
-		if err != nil {
-			logger.WithFields(logrus.Fields{
-				"call": "StreamChannelExist",
-			}).Errorln(err.Error())
-			return ""
-		}
-	}
+func (a *webMuxerAdapter) WriteHeader(codecs []av.CodecData, sdp64 string) (string, error) {
+	return a.m.WriteHeader(codecs, sdp64)
+}
 
-	codecs, err := Storage.StreamChannelCodecs(uuid)
-	if err != nil {
-		logger.WithFields(logrus.Fields{
-			"call": "StreamCodecs",
-		}).Errorln(err.Error())
-		return ""
-	}
-	muxerWebRTC := webrtc.NewMuxer(webrtc.Options{ICEServers: Storage.ServerICEServers(), ICEUsername: Storage.ServerICEUsername(), ICECredential: Storage.ServerICECredential(), PortMin: Storage.ServerWebRTCPortMin(), PortMax: Storage.ServerWebRTCPortMax()})
-	answer, err := muxerWebRTC.WriteHeader(codecs, data)
-	if err != nil {
-		logger.WithFields(logrus.Fields{
-			"call": "WriteHeader",
-		}).Errorln(err.Error())
-		return ""
-	}
+func (a *webMuxerAdapter) WritePacket(pkt av.Packet) error {
+	return a.m.WritePacket(pkt)
+}
 
-	go func() {
-		cid, ch, _, err := Storage.ClientAdd(uuid, WEBRTC)
-		if err != nil {
-			logger.WithFields(logrus.Fields{
-				"call": "ClientAdd",
-			}).Errorln(err.Error())
-			return
-		}
-		defer Storage.ClientDelete(uuid, cid)
-		var videoStart bool
-		noVideo := time.NewTimer(10 * time.Second)
-		for {
-			select {
-			case <-noVideo.C:
-				//				c.IndentedJSON(500, Message{Status: 0, Payload: ErrorStreamNoVideo.Error()})
-				logger.WithFields(logrus.Fields{
-					"call": "ErrorStreamNoVideo",
-				}).Errorln(ErrorStreamNoVideo.Error())
-				return
-			case pck := <-ch:
-				if pck.IsKeyFrame {
-					noVideo.Reset(10 * time.Second)
-					videoStart = true
-				}
-				if !videoStart {
-					continue
-				}
-				err = muxerWebRTC.WritePacket(*pck)
-				if err != nil {
-					logger.WithFields(logrus.Fields{
-						"call": "WritePacket",
-					}).Errorln(err.Error())
-					return
-				}
-			}
-		}
-	}()
-
-	return answer
+func (a *webMuxerAdapter) Close() error {
+	return a.m.Close()
 }
