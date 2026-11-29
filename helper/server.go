@@ -2,14 +2,9 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"io"
 	"mime"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
-	"sync/atomic"
 	"time"
 )
 
@@ -22,37 +17,24 @@ func init() {
 	mime.AddExtensionType(".vtt", "text/vtt")
 }
 
-// StartServer serves dir. master.m3u8 is rewritten on the way out
-// (RewriteMasterPlaylist) so the subtitle rendition is on by default and
-// labeled with the real track name/language, and given a variant line
-// (EnsureVariant, advertising bandwidth) while ffmpeg has not yet written
-// one. That variant line then gets CODECS and VIDEO-RANGE from init.mp4,
-// and for HDR a FRAME-RATE from the first segment (AddVariantAttrs,
-// VariantAttrs; rangeHint stands in for a missing colr box): without them an
-// HDR stream is announced as SDR, which AVFoundation fails (issue #45).
-// Everything else is a plain file serve. subName/subLang/rangeHint may be
-// empty (no-subs casts never produce a master.m3u8, so the rewrite path
-// simply never runs for them).
-func StartServer(dir, subName, subLang string, bandwidth int, rangeHint string) (int, func(), error) {
+// StartServer serves dir behind gate. The advertised entry playlist (the
+// master for subtitled casts, the media playlist otherwise) is served from
+// gate's frozen, atomically-published bytes: it does not exist as far as HTTP
+// is concerned until the helper has verified every playlist it references and
+// published it, and afterwards every response is byte-identical. The
+// master's subtitle rewrite, synthesized variant line and HDR CODECS /
+// VIDEO-RANGE / FRAME-RATE attributes therefore happen once, at publish time,
+// rather than being recomputed on each request from files ffmpeg may still be
+// writing. Everything else is a plain file serve.
+func StartServer(dir string, gate *readiness) (int, func(), error) {
 	ln, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
 		return 0, nil, err
 	}
 	files := http.FileServer(http.Dir(dir))
-	var warnedFrameRate atomic.Bool
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/master.m3u8" {
-			if b, rerr := os.ReadFile(filepath.Join(dir, "master.m3u8")); rerr == nil {
-				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-				master := EnsureVariant(RewriteMasterPlaylist(string(b), subName, subLang), bandwidth)
-				v := VariantAttrs(dir, rangeHint)
-				if v.VideoRange != "" && v.FrameRate == "" && warnedFrameRate.CompareAndSwap(false, true) {
-					// The TV will reject this master; say why in the plugin log.
-					fmt.Fprintf(os.Stderr, "HDR variant (%s) has no FRAME-RATE: could not read the frame rate from %s\n", v.VideoRange, firstSegment)
-				}
-				io.WriteString(w, AddVariantAttrs(master, v))
-				return
-			}
+		if gate.Handler(w, r) {
+			return
 		}
 		// Hide io.ReaderFrom so net/http uses buffered writes for these files.
 		// On affected macOS network setups, sendfile can put the body before

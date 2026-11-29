@@ -167,7 +167,18 @@ func ProgressPct(outTimeUS int64, duration float64) float64 {
 	return pct
 }
 
-func RunJob(c JobConfig, out io.Writer) (func(), <-chan error) {
+// RunJob runs the ffmpeg HLS packaging job, streaming its progress to out.
+//
+// ensureReady is invoked synchronously the moment ffmpeg reports progress=end,
+// before the packaged event is emitted. The serve loop passes the gate's
+// build-and-publish step, so "packaged" can never overtake "ready": even an
+// instant job (whose end line arrives before the readiness poll fires) has the
+// complete playlist published and the ready event emitted first. It returns
+// whether the playlist is in fact ready; a false result suppresses packaged and
+// the check is retried once the process has exited, leaving the serve loop to
+// fail the cast if a complete playlist never materializes. A nil ensureReady
+// (the unit tests) keeps the old behavior of emitting packaged immediately.
+func RunJob(c JobConfig, out io.Writer, ensureReady func() bool) (func(), <-chan error) {
 	done := make(chan error, 1)
 	cmd := exec.Command(c.FFmpeg, BuildArgs(c)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -189,6 +200,9 @@ func RunJob(c JobConfig, out io.Writer) (func(), <-chan error) {
 	// Closed once ffmpeg has exited and its result is on done, so stop can
 	// block until the process is really gone.
 	finished := make(chan struct{})
+	// Set when progress=end arrived before the playlist was ready; packaged is
+	// then emitted after exit if the final state is complete.
+	packagedHeld := false
 
 	go func() {
 		sc := bufio.NewScanner(stdout)
@@ -204,7 +218,14 @@ func RunJob(c JobConfig, out io.Writer) (func(), <-chan error) {
 				}
 			case "progress":
 				if v == "end" {
-					Emit(out, "packaged", nil)
+					// Verify and publish the advertised playlist before
+					// packaged, so the event can never describe an unready
+					// stream. Held for the post-exit retry if not ready yet.
+					if ensureReady == nil || ensureReady() {
+						Emit(out, "packaged", nil)
+					} else {
+						packagedHeld = true
+					}
 				}
 			}
 		}
@@ -212,6 +233,13 @@ func RunJob(c JobConfig, out io.Writer) (func(), <-chan error) {
 		werr := cmd.Wait()
 		if werr != nil {
 			werr = fmt.Errorf("ffmpeg: %w; stderr: %s", werr, strings.TrimSpace(stderr.String()))
+		}
+		// A successful job whose end line raced the playlist: re-check now that
+		// ffmpeg has fully exited and flushed every file, then emit packaged.
+		// A still-incomplete playlist stays unreported and the serve loop fails
+		// the cast from its done branch.
+		if werr == nil && packagedHeld && ensureReady != nil && ensureReady() {
+			Emit(out, "packaged", nil)
 		}
 		// Mark job as done before sending to channel
 		jobDone.Store(1)

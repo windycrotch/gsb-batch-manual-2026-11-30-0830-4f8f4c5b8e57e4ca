@@ -9,7 +9,12 @@ import (
 // media and subtitle playlists, the fMP4 init segment, media segments and
 // WebVTT segments. The pidfile is deliberately not here — it belongs to
 // the process lifecycle, not the cast.
-var castArtifacts = []string{"index.m3u8", "master.m3u8", "*_vtt.m3u8", "*.vtt", "init.mp4", "seg_*.m4s"}
+var castArtifacts = []string{
+	"index.m3u8", "master.m3u8", "*_vtt.m3u8", "*.vtt", "init.mp4", "seg_*.m4s",
+	// A crash between the staging write and its atomic rename leaves a hidden
+	// half-published playlist; it must be swept like any other cast artifact.
+	"*.m3u8" + stagingSuffix,
+}
 
 // cleanOutDir removes every cast artifact from dir. A remux is a second
 // copy of the source's bitstreams, so this runs on every exit path, not

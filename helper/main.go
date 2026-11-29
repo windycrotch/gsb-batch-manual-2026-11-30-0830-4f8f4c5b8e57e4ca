@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -65,27 +66,20 @@ func runServe(argv []string) {
 	fs.StringVar(&rangeHint, "vrange", "", "PQ or HLG when the player decodes an HDR transfer; used for the master's VIDEO-RANGE when init.mp4 has no colr box")
 	fs.Parse(argv)
 
-	// pidfile is set once -out is known to be non-empty (right after the
-	// flag-validation check below). fail removes it before exiting — a
-	// no-op, error ignored, if it's still empty (validation failed before
-	// -out was usable) or if it was never actually written (e.g.
-	// WritePidfile itself failed) — so every error exit leaves no stale
-	// pidfile behind, matching the WatchParent-triggered exit path below.
-	var pidfile string
-	// outOwned flips once TakeOver has cleared the output directory of any
-	// previous instance. Only then may an exit sweep it: before that, the
-	// files there may belong to a cast another instance is still serving.
+	// outOwned flips only once this process has won exclusive ownership of the
+	// output directory. Only then may an exit sweep it: before that, the files
+	// there may belong to another cast an instance is still serving.
 	outOwned := false
-	// stopJob is replaced once ffmpeg is running; fail can run before that.
+	// releasePid is set once the pidfile is acquired; removing it is the last
+	// step of every exit path. stopJob is replaced once ffmpeg is running.
+	releasePid := func() {}
 	stopJob := func() {}
 	fail := func(msg string) {
 		stopJob()
 		if outOwned {
 			cleanOutDir(c.OutDir)
 		}
-		if pidfile != "" {
-			os.Remove(pidfile)
-		}
+		releasePid()
 		Emit(os.Stdout, "error", map[string]any{"msg": msg})
 		os.Exit(1)
 	}
@@ -99,24 +93,38 @@ func runServe(argv []string) {
 	if err := os.MkdirAll(c.OutDir, 0o755); err != nil {
 		fail(err.Error())
 	}
-	pidfile = filepath.Join(c.OutDir, "helper.pid")
-	if err := TakeOver(pidfile); err != nil {
-		fail("stale instance: " + err.Error())
-	}
-	outOwned = true
-	// Every exit path below sweeps, so this only matters for a previous
-	// instance that died without getting to its own sweep (kill -9).
-	cleanOutDir(c.OutDir)
-	if err := WritePidfile(pidfile); err != nil {
+	pidfile := filepath.Join(c.OutDir, "helper.pid")
+	// Exclusive claim: a live owner means another cast is serving this
+	// directory, so refuse without touching its files. A stale owner is
+	// reaped inside AcquirePidfile.
+	release, err := AcquirePidfile(pidfile)
+	if err != nil {
+		if errors.Is(err, ErrPidfileHeld) {
+			fail("another cast is already serving this output directory")
+		}
 		fail(err.Error())
 	}
-	defer os.Remove(pidfile)
+	releasePid = release
+	outOwned = true
+	// We now own the directory outright; clear any leftovers from an instance
+	// that died before its own sweep (kill -9).
+	cleanOutDir(c.OutDir)
 
 	var srcSize int64
 	if fi, serr := os.Stat(c.Source); serr == nil {
 		srcSize = fi.Size()
 	}
-	port, shutdown, err := StartServer(c.OutDir, c.SubName, c.SubLang, AdvertisedBandwidth(c, srcSize), rangeHint)
+	// readyURL is filled in once the server's port and LAN IP are known, which
+	// is after the gate is constructed. The gate only fires onReady later, by
+	// which point it is set, so the closure just reads the variable then.
+	readyURL := ""
+	// The ready event is emitted from inside the gate's one-shot readiness
+	// transition, so it happens exactly once even though two goroutines (the
+	// poller and RunJob's progress=end callback) race toward readiness.
+	gate := newReadiness(c, AdvertisedBandwidth(c, srcSize), rangeHint, func() {
+		Emit(os.Stdout, "ready", map[string]any{"url": readyURL})
+	})
+	port, shutdown, err := StartServer(c.OutDir, gate)
 	if err != nil {
 		fail(err.Error())
 	}
@@ -126,9 +134,27 @@ func runServe(argv []string) {
 	if err != nil {
 		fail(err.Error())
 	}
+	readyURL = fmt.Sprintf("http://%s:%d/%s", ip, port, gate.Entry())
+
+	// publishReady validates that every playlist the TV needs is on disk and
+	// complete, computes the final served bytes once, and atomically renames
+	// them into place. The gate emits the ready event itself on that one
+	// transition; this only reports whether readiness was reached. Returns
+	// false while the output is still incomplete (the caller retries); an
+	// actual IO failure fails the cast.
+	publishReady := func() bool {
+		ready, perr := gate.EnsurePublished()
+		if perr != nil {
+			fail(perr.Error())
+		}
+		return ready
+	}
 
 	var done <-chan error
-	stopJob, done = RunJob(c, os.Stdout)
+	// publishReady is also handed to RunJob as the progress=end gate, so the
+	// packaged event cannot be emitted until the playlist is published and the
+	// ready event has gone out — even for a job that finishes instantly.
+	stopJob, done = RunJob(c, os.Stdout, publishReady)
 
 	// teardown is every non-error way out: stop ffmpeg (blocks until it has
 	// exited), then sweep. The remux leaves with the cast, not at the next
@@ -136,67 +162,36 @@ func runServe(argv []string) {
 	teardown := func() {
 		stopJob()
 		cleanOutDir(c.OutDir)
+		releasePid()
 	}
 
 	WatchParent(parent, func() {
 		teardown()
-		os.Remove(pidfile)
 		os.Exit(0)
 	})
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
 
-	// The TV can start pulling as soon as the advertised playlist exists.
-	// With subs that's ffmpeg's master playlist — but the variant playlists
-	// it points at (media + subtitle rendition) must exist too before the
-	// URL is usable.
-	playlistName := c.PlaylistName()
-	readyURL := fmt.Sprintf("http://%s:%d/%s", ip, port, playlistName)
-	playlistReady := func() bool {
-		if _, err := os.Stat(filepath.Join(c.OutDir, playlistName)); err != nil {
-			return false
-		}
-		if c.HasSub() {
-			if _, err := os.Stat(filepath.Join(c.OutDir, "index.m3u8")); err != nil {
-				return false
-			}
-			// master.m3u8's subtitle rendition URI= points at this file; the
-			// TV will 404 on it if the master is advertised before it exists.
-			if _, err := os.Stat(filepath.Join(c.OutDir, "index_vtt.m3u8")); err != nil {
-				return false
-			}
-		}
-		return true
-	}
 	readyDeadline := time.Now().Add(120 * time.Second)
 	readyTick := time.NewTicker(200 * time.Millisecond)
 	defer readyTick.Stop()
-	ready := false
 	for {
 		select {
 		case <-readyTick.C:
-			if !ready {
-				if playlistReady() {
-					Emit(os.Stdout, "ready", map[string]any{"url": readyURL})
-					ready = true
-					readyTick.Stop()
-				} else if time.Now().After(readyDeadline) {
-					fail("packaging produced no playlist within 120s")
-				}
+			if gate.IsReady() {
+				continue // already advertised; nothing left to poll for
+			}
+			if publishReady() {
+				readyTick.Stop()
+			} else if time.Now().After(readyDeadline) {
+				fail("packaging produced no complete playlist within 120s")
 			}
 		case err := <-done:
 			if err != nil {
 				fail(err.Error())
 			}
-			if !ready {
-				// Job finished before the poll noticed the playlist (tiny file).
-				if playlistReady() {
-					Emit(os.Stdout, "ready", map[string]any{"url": readyURL})
-					ready = true
-					readyTick.Stop()
-				} else {
-					fail("ffmpeg finished but produced no playlist")
-				}
+			if !publishReady() {
+				fail("ffmpeg finished but produced no complete playlist")
 			}
 			// Keep serving completed VOD until killed.
 			<-sigs

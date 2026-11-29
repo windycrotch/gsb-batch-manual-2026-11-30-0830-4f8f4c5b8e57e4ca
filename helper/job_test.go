@@ -197,7 +197,7 @@ func TestRunJobEmitsProgressAndPackaged(t *testing.T) {
 	c := baseCfg()
 	c.FFmpeg = stub
 	var buf bytes.Buffer
-	_, done := RunJob(c, &buf)
+	_, done := RunJob(c, &buf, nil)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestRunJobFailureCarriesStderr(t *testing.T) {
 	c := baseCfg()
 	c.FFmpeg = stub
 	var buf bytes.Buffer
-	_, done := RunJob(c, &buf)
+	_, done := RunJob(c, &buf, nil)
 	err := <-done
 	if err == nil || !strings.Contains(err.Error(), "Unknown encoder") {
 		t.Fatalf("want stderr in error, got %v", err)
@@ -235,7 +235,7 @@ func TestRunJobStop(t *testing.T) {
 	c := baseCfg()
 	c.FFmpeg = stub
 	var buf bytes.Buffer
-	stop, done := RunJob(c, &buf)
+	stop, done := RunJob(c, &buf, nil)
 	time.Sleep(200 * time.Millisecond)
 	stop()
 	select {
@@ -250,7 +250,7 @@ func TestRunJobStopAfterDone(t *testing.T) {
 	c := baseCfg()
 	c.FFmpeg = stub
 	var buf bytes.Buffer
-	stop, done := RunJob(c, &buf)
+	stop, done := RunJob(c, &buf, nil)
 	// Wait for job to complete
 	if err := <-done; err != nil {
 		t.Fatalf("job failed: %v", err)
@@ -337,7 +337,7 @@ func TestRunJobStopWaitsForExit(t *testing.T) {
 	c := baseCfg()
 	c.FFmpeg = stub
 	var buf bytes.Buffer
-	stop, done := RunJob(c, &buf)
+	stop, done := RunJob(c, &buf, nil)
 	time.Sleep(200 * time.Millisecond)
 	stop()
 	select {

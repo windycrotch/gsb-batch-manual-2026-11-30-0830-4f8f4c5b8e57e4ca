@@ -14,8 +14,9 @@ func TestServerMIMEAndRange(t *testing.T) {
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "index.m3u8"), []byte("#EXTM3U\n"), 0o644)
 	os.WriteFile(filepath.Join(dir, "seg_0000.m4s"), []byte("0123456789"), 0o644)
+	gate := newReadiness(JobConfig{OutDir: dir}, 0, "", nil)
 
-	port, shutdown, err := StartServer(dir, "", "", 0, "")
+	port, shutdown, err := StartServer(dir, gate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -23,15 +24,7 @@ func TestServerMIMEAndRange(t *testing.T) {
 
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
 
-	resp, err := http.Get(base + "/index.m3u8")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if ct := resp.Header.Get("Content-Type"); ct != "application/vnd.apple.mpegurl" {
-		t.Fatalf("m3u8 content-type = %q", ct)
-	}
-
+	// A segment (non-entry path) is still a plain file serve with its MIME.
 	req, _ := http.NewRequest("GET", base+"/seg_0000.m4s", nil)
 	req.Header.Set("Range", "bytes=2-4")
 	resp2, err := http.DefaultClient.Do(req)
@@ -48,69 +41,74 @@ func TestServerMIMEAndRange(t *testing.T) {
 	}
 }
 
-func TestServerRewritesMasterPlaylist(t *testing.T) {
+// The entry playlist must not be fetchable before the gate publishes it, even
+// though ffmpeg has already created the file on disk.
+func TestServerEntryHiddenBeforePublish(t *testing.T) {
 	dir := t.TempDir()
-	master := "#EXTM3U\n#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"default\",NAME=\"subtitle_0\",DEFAULT=NO,AUTOSELECT=YES,URI=\"index_vtt.m3u8\"\nindex.m3u8\n"
-	os.WriteFile(filepath.Join(dir, "master.m3u8"), []byte(master), 0o644)
-	os.WriteFile(filepath.Join(dir, "seg_0000.vtt"), []byte("WEBVTT\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "index.m3u8"), []byte("#EXTM3U\n"), 0o644)
+	gate := newReadiness(JobConfig{OutDir: dir}, 0, "", nil)
 
-	port, shutdown, err := StartServer(dir, "English", "en", 0, "")
+	port, shutdown, err := StartServer(dir, gate)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer shutdown()
-	base := fmt.Sprintf("http://127.0.0.1:%d", port)
 
-	resp, err := http.Get(base + "/master.m3u8")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if ct := resp.Header.Get("Content-Type"); ct != "application/vnd.apple.mpegurl" {
-		t.Fatalf("master content-type = %q", ct)
-	}
-	s := string(body)
-	if !strings.Contains(s, "DEFAULT=YES") || !strings.Contains(s, `NAME="English"`) || !strings.Contains(s, `LANGUAGE="en"`) {
-		t.Fatalf("master not rewritten:\n%s", s)
-	}
-
-	resp2, err := http.Get(base + "/seg_0000.vtt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp2.Body.Close()
-	if ct := resp2.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/vtt") {
-		t.Fatalf("vtt content-type = %q", ct)
-	}
-}
-
-func TestServerMissingMasterFallsThrough(t *testing.T) {
-	dir := t.TempDir()
-	port, shutdown, err := StartServer(dir, "", "", 0, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer shutdown()
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/master.m3u8", port))
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/index.m3u8", port))
 	if err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("missing master should 404, got %d", resp.StatusCode)
+		t.Fatalf("entry before publish must 404, got %d", resp.StatusCode)
 	}
 }
 
-// Issue #26: while ffmpeg is still packaging a stream copy, its master.m3u8
-// names the subtitle rendition but no variant, and AVFoundation (WebKit's
-// <video>, the Apple TV) rejects it outright. The served master must carry a
-// variant from the first request.
-func TestServerAddsVariantToIncompleteMaster(t *testing.T) {
+// After publish the entry is served with the HLS MIME type and frozen bytes.
+func TestServerServesPublishedEntry(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "master.m3u8"), []byte(ffmpegMasterNoVariant), 0o644)
+	os.WriteFile(filepath.Join(dir, "index.m3u8"), []byte("#EXTM3U\nseg_0000.m4s\n"), 0o644)
+	c := JobConfig{OutDir: dir}
+	gate := newReadiness(c, 0, "", nil)
+	if err := gate.Build(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.Publish(); err != nil {
+		t.Fatal(err)
+	}
 
-	port, shutdown, err := StartServer(dir, "English", "en", 7_000_000, "")
+	port, shutdown, err := StartServer(dir, gate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shutdown()
+
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/index.m3u8", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("published entry: status %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/vnd.apple.mpegurl" {
+		t.Fatalf("m3u8 content-type = %q", ct)
+	}
+	if string(body) != "#EXTM3U\nseg_0000.m4s\n" {
+		t.Fatalf("served entry not the frozen bytes:\n%s", body)
+	}
+}
+
+// A request for the master when this cast has no subtitles is a plain file
+// request, not a gate entry: the gate only owns the configured entry name.
+func TestServerGateOnlyOwnsEntry(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "master.m3u8"), []byte("#EXTM3U\n"), 0o644)
+	// No-subs config: entry is index.m3u8, which does not exist.
+	gate := newReadiness(JobConfig{OutDir: dir}, 0, "", nil)
+
+	port, shutdown, err := StartServer(dir, gate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,59 +118,29 @@ func TestServerAddsVariantToIncompleteMaster(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	s := string(body)
-	if !strings.Contains(s, "#EXT-X-STREAM-INF:BANDWIDTH=7000000,SUBTITLES=\"subs\"\nindex.m3u8\n") {
-		t.Fatalf("served master has no variant:\n%s", s)
-	}
-	if !strings.Contains(s, `NAME="English"`) {
-		t.Fatalf("subtitle rewrite must still apply:\n%s", s)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("non-entry master should fall through to file serve, got %d", resp.StatusCode)
 	}
 }
 
-// Issue #45: ffmpeg's master names no codecs, video range or frame rate. An
-// HDR variant without VIDEO-RANGE is SDR by definition and without
-// FRAME-RATE AVFoundation rejects it; the served master takes all three from
-// the segments ffmpeg wrote.
-func TestServerAddsCodecsAndVideoRangeFromInitSegment(t *testing.T) {
+func TestServerVttMIME(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "master.m3u8"), []byte(ffmpegMasterNoVariant), 0o644)
-	os.WriteFile(filepath.Join(dir, "init.mp4"), hdrInit(0, 24000, 0), 0o644)
-	os.WriteFile(filepath.Join(dir, "seg_0000.m4s"), mediaSegment(traf(tfhd(1, 1001), trunDurations(1001, 1001))), 0o644)
-
-	port, shutdown, err := StartServer(dir, "English", "en", 7_000_000, "")
+	os.WriteFile(filepath.Join(dir, "seg_0000.vtt"), []byte("WEBVTT\n"), 0o644)
+	gate := newReadiness(JobConfig{OutDir: dir}, 0, "", nil)
+	port, shutdown, err := StartServer(dir, gate)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer shutdown()
 
-	s := getBody(t, fmt.Sprintf("http://127.0.0.1:%d/master.m3u8", port))
-	want := `#EXT-X-STREAM-INF:BANDWIDTH=7000000,SUBTITLES="subs",CODECS="hvc1.2.4.L150.B0,ec-3",VIDEO-RANGE=PQ,FRAME-RATE=23.976` + "\nindex.m3u8\n"
-	if !strings.Contains(s, want) {
-		t.Fatalf("served master lacks codecs/range:\n%s", s)
-	}
-}
-
-// A source that tags PQ only in the bitstream gets no colr box from ffmpeg;
-// the plugin's hint (mpv's decoded transfer) fills in.
-func TestServerUsesRangeHintWithoutColr(t *testing.T) {
-	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, "master.m3u8"), []byte(ffmpegMasterNoVariant), 0o644)
-	os.WriteFile(filepath.Join(dir, "init.mp4"), initSegment(
-		trak("vide", visualEntry("hvc1", hvcC(0, 0, 2, 0x20000000, constraintB0, 150))),
-		trak("soun", audioEntry("ec-3", 0)),
-	), 0o644)
-
-	port, shutdown, err := StartServer(dir, "English", "en", 7_000_000, "PQ")
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/seg_0000.vtt", port))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer shutdown()
-
-	s := getBody(t, fmt.Sprintf("http://127.0.0.1:%d/master.m3u8", port))
-	if !strings.Contains(s, `CODECS="hvc1.2.4.L150.B0,ec-3",VIDEO-RANGE=PQ`) {
-		t.Fatalf("hint not applied:\n%s", s)
+	resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/vtt") {
+		t.Fatalf("vtt content-type = %q", ct)
 	}
 }
 
