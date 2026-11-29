@@ -3,6 +3,28 @@
 rhythr is an unofficial community tool and is not affiliated with or
 endorsed by Rhythia or Capo Games.
 
+## Unreleased
+
+- **An older run's shared hits and the cursor settle together.** Before
+  mid-May 2026 the game wrote one flagged frame for all the notes hit in a
+  moment, so such a file names more hits in its header than it has flags.
+  rhythr recovered the difference from the cursor, but only after it had
+  already let the cursor reattribute the flags to the notes; the two steps
+  could pick different notes for the same hit, so one file could read one
+  way in the video and another in the counts. The top-up now runs in the
+  same pass as the reattribution: the cursor settles which note each flag
+  stands for first, then a note the cursor also covered in a marked moment
+  is taken along, up to the header's count. A note the cursor never
+  touched is never added, no flagged frame is ever shared by two
+  reattributed hits, and the hit total never moves to make the numbers
+  fit. When the flags cannot reach the header's count the shortfall is
+  reported by the integrity check instead of passing as if complete. Newer
+  runs, written one frame per hit, are resolved exactly as before and are
+  never topped up. Resolving the same replay twice gives the same result,
+  and a header with an absurd speed (zero, negative, NaN or huge) still
+  yields a finite, positive hit window, so nothing sizes a buffer from it
+  and crashes.
+
 ## v0.9.1 (2026-11-24)
 
 - **Notes have the size they have in the game.** With an imported skin

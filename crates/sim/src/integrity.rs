@@ -14,9 +14,14 @@
 //! Older recordings flag the moment, not the hit (see
 //! [`hitreg::marks_moments`]): their flags may be fewer than the header's
 //! hits, and the hits beyond them have to be accounted for by notes a
-//! flagged moment's cursor covered. That is as far as such a file can be
-//! held to its header. It cannot tell a note hit together with another
-//! from a miss the cursor happened to cover in a flagged moment.
+//! flagged moment's cursor covered. That top-up is part of the same
+//! attribution that reattributes flags by the cursor (see
+//! [`hitreg::judge`]), so the totals compared here are the run's one
+//! resolution, not a value that changes between a pre- and a
+//! post-supplement pass. When the top-up cannot reach the header's count,
+//! the derived hits stay short and the checks below report the difference
+//! rather than passing silently. It cannot tell a note hit together with
+//! another from a miss the cursor happened to cover in a flagged moment.
 
 use rhythia_formats::map::{Map, Note};
 use rhythia_formats::rhr::{Origin, Replay};
