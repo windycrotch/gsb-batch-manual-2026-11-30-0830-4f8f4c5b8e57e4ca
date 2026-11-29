@@ -8,8 +8,14 @@ import (
 	"bytes"
 	"github.com/yutopp/go-rtmp"
 	rtmpmsg "github.com/yutopp/go-rtmp/message"
+	"net"
 	"net/url"
+	"time"
 )
+
+// DialTimeout bounds the initial connect and every reconnect attempt so a
+// non-responsive remote cannot stall the session teardown.
+const DialTimeout = 5 * time.Second
 
 type Remote struct {
 	Client *rtmp.ClientConn
@@ -40,7 +46,7 @@ func DialRemote(h *Handler, host, path, key string) (*Remote, error) {
 		host += ":1935"
 	}
 
-	client, err := rtmp.Dial("rtmp", host, &rtmp.ConnConfig{})
+	client, err := rtmp.DialWithDialer(&net.Dialer{Timeout: DialTimeout}, "rtmp", host, &rtmp.ConnConfig{})
 	if err != nil {
 		return nil, err
 	}

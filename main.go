@@ -137,7 +137,7 @@ func handleDirect(h *Handler, host, path string) error {
 
 	h.Logln("Endpoint connecting:", host)
 
-	ep, err := DialRemote(h, host, path, h.PubMsg.PublishingName)
+	ep, err := NewRemoteEndpoint(h, 0, host, path, h.PubMsg.PublishingName)
 	if err != nil {
 		return err
 	}
@@ -201,7 +201,7 @@ func handleProfile(h *Handler, profileDir, profileName string) error {
 	for i, remote := range profile.Remotes {
 		h.Logln("Endpoint", i, "connecting:", remote.Host)
 
-		ep, err := DialRemote(h, remote.Host, remote.Path, remote.Key)
+		ep, err := NewRemoteEndpoint(h, i, remote.Host, remote.Path, remote.Key)
 		if err != nil {
 			return err
 		}

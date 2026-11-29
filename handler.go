@@ -11,6 +11,7 @@ import (
 	rtmpmsg "github.com/yutopp/go-rtmp/message"
 	"io"
 	"net/url"
+	"sync"
 	"time"
 )
 
@@ -28,21 +29,42 @@ type Handler struct {
 	HandleFunc func(h *Handler) error
 
 	HooksOnClose []func()
+
+	closeOnce sync.Once
 }
 
 func (h *Handler) Logln(a ...interface{}) {
 	fmt.Println(append([]any{h.Time}, a...)...)
 }
 
-func (h *Handler) Close() {
+// teardown closes every endpoint (including ones still reconnecting),
+// waits for all of them to finish, and only then runs the afterClose
+// hooks. Guarded by sync.Once so the whole sequence runs exactly once.
+func (h *Handler) teardown() {
+	var wg sync.WaitGroup
 	for _, ep := range h.Endpoints {
-		ep.Close()
+		wg.Add(1)
+		go func(ep Endpoint) {
+			defer wg.Done()
+			ep.Close()
+		}(ep)
+	}
+	wg.Wait()
+
+	h.Logln("Closed.")
+	for _, hook := range h.HooksOnClose {
+		hook()
 	}
 }
 
-func (h *Handler) EndpointError(i int, err error) error {
+func (h *Handler) Close() {
+	h.closeOnce.Do(h.teardown)
+}
+
+// EndpointError logs a per-endpoint failure. It never propagates: a single
+// failing endpoint must not abort the session for the others.
+func (h *Handler) EndpointError(i int, err error) {
 	h.Logln("Endpoint", i, "error:", err)
-	return err
 }
 
 func (h *Handler) OnConnect(timestamp uint32, cmd *rtmpmsg.NetConnectionConnect) (err error) {
@@ -77,7 +99,7 @@ func (h *Handler) OnAudio(timestamp uint32, payload io.Reader) error {
 	for i, ep := range h.Endpoints {
 		err := ep.WriteAudio(timestamp, p)
 		if err != nil {
-			return h.EndpointError(i, err)
+			h.EndpointError(i, err)
 		}
 	}
 
@@ -93,7 +115,7 @@ func (h *Handler) OnVideo(timestamp uint32, payload io.Reader) error {
 	for i, ep := range h.Endpoints {
 		err := ep.WriteVideo(timestamp, p)
 		if err != nil {
-			return h.EndpointError(i, err)
+			h.EndpointError(i, err)
 		}
 	}
 
@@ -108,7 +130,7 @@ func (h *Handler) OnSetDataFrame(timestamp uint32, data *rtmpmsg.NetStreamSetDat
 			Body:     bytes.NewReader(data.Payload),
 		})
 		if err != nil {
-			return h.EndpointError(i, err)
+			h.EndpointError(i, err)
 		}
 	}
 
@@ -116,9 +138,5 @@ func (h *Handler) OnSetDataFrame(timestamp uint32, data *rtmpmsg.NetStreamSetDat
 }
 
 func (h *Handler) OnClose() {
-	h.Close()
-	h.Logln("Closed.")
-	for _, hook := range h.HooksOnClose {
-		hook()
-	}
+	h.closeOnce.Do(h.teardown)
 }
