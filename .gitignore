@@ -1,0 +1,9 @@
+*.code-workspace
+.DS_Store
+/catnip
+.vscode/
+/cmd/catnip/profile.go
+/prof.go
+/target
+/CatnipJulia/Manifest.toml
+/CatnipJulia/CatnipJuliaSysimagePrecompile.so
