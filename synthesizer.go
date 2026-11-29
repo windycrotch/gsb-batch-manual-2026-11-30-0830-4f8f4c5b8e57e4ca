@@ -63,14 +63,47 @@ func (s *Synthesizer) SetVolume(v float64) {
 }
 
 // SetInstruments loads the instruments from a list received from GetInstruments.
+//
+// The instrument set is only accepted if it matches the synthesizer channel
+// count and its compiled module is structurally suitable for note playback.
+// On a mismatch an error is returned and the currently playable state is
+// left completely untouched.
 func (s *Synthesizer) SetInstruments(is *SynthesizerInstruments) error {
+	if is == nil {
+		return errors.New("nil instruments")
+	}
 	if len(s.stream.channels) != is.numChannels {
 		return errors.New("mismatching channel count")
+	}
+	if err := validateSynthModule(is.instOnly, is.numChannels); err != nil {
+		return err
 	}
 
 	s.stream.activeChannels = s.stream.activeChannels[:0]
 	s.stream.assignCompiledModule(is.instOnly)
 
+	return nil
+}
+
+// validateSynthModule verifies that a compiled module can drive note
+// previews for a synthesizer with numChannels channels.
+// It performs no mutations, so a rejected set never affects playback.
+func validateSynthModule(m module, numChannels int) error {
+	if len(m.patterns) != 1 || len(m.patternOrder) != 1 {
+		return errors.New("incompatible instrument set: expected a single synth pattern")
+	}
+	pat := m.patternOrder[0]
+	if pat == nil || pat.numChannels != numChannels {
+		return errors.New("incompatible instrument set: mismatching pattern channel count")
+	}
+	if len(pat.notes) < numChannels {
+		return errors.New("incompatible instrument set: pattern has not enough note slots")
+	}
+	for _, noteID := range pat.notes[:numChannels] {
+		if int(noteID) >= len(m.noteTab) {
+			return errors.New("incompatible instrument set: note index out of range")
+		}
+	}
 	return nil
 }
 
@@ -100,13 +133,14 @@ func (s *Synthesizer) GetInstruments() *SynthesizerInstruments {
 func (s *Synthesizer) LoadInstruments(m *xmfile.Module, config LoadModuleConfig) error {
 	s.stream.applyConfigDefaults(m, &config)
 
-	s.stream.activeChannels = s.stream.activeChannels[:0]
-
+	// Compile before touching any playback state so that a failure leaves
+	// the previously loaded instruments and channels intact.
 	instOnly, err := s.compileModuleInstruments(m, config)
 	if err != nil {
 		return err
 	}
 
+	s.stream.activeChannels = s.stream.activeChannels[:0]
 	s.stream.assignCompiledModule(instOnly)
 
 	return nil
@@ -152,6 +186,12 @@ func (s *Synthesizer) compileModuleInstruments(m *xmfile.Module, config LoadModu
 
 func (s *Synthesizer) prepareToPlay(duration float64) {
 	s.noteCompiler.reset(&s.stream.module)
+
+	// Every preview is an independent note attack: reset the whole playback
+	// position together with every channel. This drops the previous note's
+	// volume, envelope frames, sample offset, portamento target and vibrato
+	// phase instead of letting them leak into the new note.
+	s.stream.rewind()
 
 	s.stream.module.effectTab = s.stream.module.effectTab[:0]
 	s.stream.module.noteTab = s.stream.module.noteTab[:0]

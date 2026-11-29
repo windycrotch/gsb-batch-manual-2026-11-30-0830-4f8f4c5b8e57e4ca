@@ -42,6 +42,11 @@ type Stream struct {
 
 	channels       []streamChannel
 	activeChannels []*streamChannel
+
+	// ended is set once the module reaches its end while looping is disabled.
+	// As long as it stays set, Read keeps returning io.EOF without producing
+	// any stale data. Rewind (and loading a new module) clears it.
+	ended bool
 }
 
 type streamSettings struct {
@@ -164,6 +169,11 @@ func (s *Stream) SetVolume(v float64) {
 // This native way of looping is ~free while InfiniteLoop has some overhead.
 func (s *Stream) SetLooping(loop bool) {
 	s.settings.loop = loop
+	// Re-enabling playback after the song reached its end makes the
+	// stream readable again; otherwise it would keep reporting EOF.
+	if loop {
+		s.ended = false
+	}
 }
 
 func (s *Stream) assignCompiledModule(m module) {
@@ -185,13 +195,10 @@ func (s *Stream) LoadModule(m *xmfile.Module, config LoadModuleConfig) error {
 		return errors.New("unsupported sample rate (only 44100 is supported)")
 	}
 
-	if cap(s.channels) < m.NumChannels {
-		s.channels = make([]streamChannel, m.NumChannels)
-		s.activeChannels = make([]*streamChannel, m.NumChannels)
-	}
-	s.channels = s.channels[:m.NumChannels]
-	s.activeChannels = s.activeChannels[:0]
-
+	// Compile the new module first, while the stream still owns the
+	// previously loaded module. Any compilation failure must leave the
+	// current playback state untouched: the caller should be able to keep
+	// playing the old module instead of getting an empty or corrupted stream.
 	compiled, err := compileModule(m, moduleConfig{
 		sampleRate: config.SampleRate,
 		bpm:        config.BPM,
@@ -201,6 +208,16 @@ func (s *Stream) LoadModule(m *xmfile.Module, config LoadModuleConfig) error {
 	if err != nil {
 		return err
 	}
+
+	// The compilation succeeded, so it's now safe to adopt the new module.
+	// Grow the channel slices only when needed; re-slicing them here is safe
+	// because the freshly compiled module is known to be playable.
+	if cap(s.channels) < m.NumChannels {
+		s.channels = make([]streamChannel, m.NumChannels)
+		s.activeChannels = make([]*streamChannel, m.NumChannels)
+	}
+	s.channels = s.channels[:m.NumChannels]
+	s.activeChannels = s.activeChannels[:0]
 
 	s.assignCompiledModule(compiled)
 
@@ -263,7 +280,16 @@ func (s *Stream) Seek(offset int64, whence int) (int64, error) {
 // as this method will try to fit as many ticks as possible.
 //
 // When stream has no bytes to produce, io.EOF error is returned.
+//
+// With looping disabled, reaching the song end makes every subsequent
+// Read return io.EOF (and n=0) until Rewind (or LoadModule) is called.
+// With looping enabled, the song never ends: both a natural song end and
+// an explicit Rewind bring the stream back to the same logical start.
 func (s *Stream) Read(b []byte) (int, error) {
+	if s.ended {
+		return 0, io.EOF
+	}
+
 	written := 0
 	eof := false
 
@@ -282,9 +308,13 @@ func (s *Stream) Read(b []byte) (int, error) {
 
 	if eof {
 		if s.settings.loop {
+			// Go through the public Rewind so a natural song end and an
+			// explicit Rewind share exactly the same rewind semantics
+			// (including the emitted sync event).
 			s.Rewind()
 			return written, nil
 		}
+		s.ended = true
 		return written, io.EOF
 	}
 	return written, nil
@@ -293,10 +323,14 @@ func (s *Stream) Read(b []byte) (int, error) {
 // Rewind prepares the stream to play the module right from the start.
 // Doing rewind is relatively cheap.
 func (s *Stream) Rewind() {
+	// The sync event describes the position the player should synchronize to.
+	// After the rewind the playback restarts at the logical song start,
+	// therefore both the event time and its payload must be zero regardless
+	// of how far the song has played before the rewind.
 	if s.settings.eventHandler != nil {
 		s.settings.eventHandler(StreamEvent{
 			Kind:  EventSync,
-			Time:  s.t,
+			Time:  0,
 			value: math.Float64bits(0),
 		})
 	}
