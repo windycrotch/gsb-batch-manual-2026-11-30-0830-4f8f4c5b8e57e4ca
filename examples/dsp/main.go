@@ -121,8 +121,22 @@ func (game *Game) Update() error {
 		if err != nil {
 			panic(err)
 		}
+		// Play is rejected silently while the channel is closed: the footstep does not
+		// enter a half-playing state and produces no sound.
 		player.SetDSPChannel(game.DSP).Play()
 
+	}
+
+	// C closes the DSP channel: every sound playing through it stops immediately, their
+	// sources are released, and further playback (like the footsteps above) is rejected.
+	if inpututil.IsKeyJustPressed(ebiten.KeyC) {
+		game.DSP.Close()
+	}
+
+	// R reopens the channel afterwards so new sounds can play through it again. Players from
+	// the closed session stay stopped and are never treated as members of the new session.
+	if inpututil.IsKeyJustPressed(ebiten.KeyR) {
+		game.DSP.Reopen()
 	}
 
 	game.Time += 1.0 / 60.0
@@ -152,8 +166,14 @@ because they're both played on the same
 DSP Channel and the effects are applied
 to the channel.
 
+Press C to close the DSP channel: all
+sound stops and footsteps triggered
+afterwards are rejected (no sound).
+Press R to reopen the channel.
+Channel closed: %v
+
 Pan level: %.2f
-Volume level: %.2f`, pan.Pan(), volume.Strength()), basicfont.Face7x13, 16, 16, color.White)
+Volume level: %.2f`, game.DSP.IsClosed(), pan.Pan(), volume.Strength()), basicfont.Face7x13, 16, 16, color.White)
 
 }
 
