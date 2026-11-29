@@ -393,21 +393,21 @@ bool FSTPVideoModuleWrapper::LoadFile(const std::string& filepath, double initia
     // Initialize time_ms and keyframe info from original video index for seeking reference
     // LowResDecoder will update time_ms with actual proxy file timing during decode
     for (size_t i = 0; i < m_frames->size(); ++i) {
-        const SimpleFrameInfo* frame_info = m_frame_index->GetFrameInfo(static_cast<int>(i));
-        if (frame_info) {
+        SimpleFrameInfo frame_info;
+        if (m_frame_index->GetFrameInfo(static_cast<int>(i), frame_info)) {
                 // CRITICAL: Use ROUNDING instead of truncation (like in old decode.cpp)
                 // At 29.97fps (33.367ms per frame) truncation creates jitter, rounding fixes it!
                 // Old solution: (relative_us + 500) / 1000 = rounding to nearest
-            (*m_frames)[i].time_ms = static_cast<int64_t>(std::round(frame_info->time_seconds * 1000.0));
+            (*m_frames)[i].time_ms = static_cast<int64_t>(std::round(frame_info.time_seconds * 1000.0));
 
             // CRITICAL: Copy is_keyframe for GOP-aware decoding
-            (*m_frames)[i].is_keyframe = frame_info->is_keyframe;
+            (*m_frames)[i].is_keyframe = frame_info.is_keyframe;
 
             static int debug_count = 0;
             if (debug_count++ < 5) {
                 std::cout << "[VIDEO] Frame " << i << ": initial time_ms=" << (*m_frames)[i].time_ms
-                          << " (from original " << std::fixed << std::setprecision(3) << frame_info->time_seconds << "s)"
-                          << (frame_info->is_keyframe ? " [KEYFRAME]" : "") << std::endl;
+                          << " (from original " << std::fixed << std::setprecision(3) << frame_info.time_seconds << "s)"
+                          << (frame_info.is_keyframe ? " [KEYFRAME]" : "") << std::endl;
             }
         } else {
             (*m_frames)[i].time_ms = -1; // Invalid time
@@ -501,6 +501,9 @@ bool FSTPVideoModuleWrapper::LoadFile(const std::string& filepath, double initia
     // new clip arrives. (Previously the loading state was cleared first, exposing that stale frame.)
     if (initial_time > 0.0 && m_frame_index) {
         int initial_frame = m_frame_index->FindFrameByTime(initial_time);
+        if (initial_frame < 0) {
+            initial_frame = 0;  // index vanished between build and display — start at the head
+        }
         initial_frame = std::max(0, std::min(initial_frame, static_cast<int>(m_frames->size()) - 1));
         std::cout << "[VIDEO] Initial display at " << initial_time << "s (frame " << initial_frame << ")" << std::endl;
         DisplayFrame(initial_frame);
@@ -755,10 +758,10 @@ bool FSTPVideoModuleWrapper::SetupProxyDecoder() {
         for (size_t i = 0; i < m_half_fps_frames->size(); ++i) {
             size_t orig_idx = i * 2;
             if (orig_idx < m_frames->size()) {
-                const SimpleFrameInfo* frame_info = m_frame_index->GetFrameInfo(static_cast<int>(orig_idx));
-                if (frame_info) {
-                    (*m_half_fps_frames)[i].time_ms = static_cast<int64_t>(std::round(frame_info->time_seconds * 1000.0));
-                    (*m_half_fps_frames)[i].is_keyframe = frame_info->is_keyframe;
+                SimpleFrameInfo frame_info;
+                if (m_frame_index->GetFrameInfo(static_cast<int>(orig_idx), frame_info)) {
+                    (*m_half_fps_frames)[i].time_ms = static_cast<int64_t>(std::round(frame_info.time_seconds * 1000.0));
+                    (*m_half_fps_frames)[i].is_keyframe = frame_info.is_keyframe;
                 } else {
                     (*m_half_fps_frames)[i].time_ms = -1;
                     (*m_half_fps_frames)[i].is_keyframe = false;
@@ -1517,8 +1520,8 @@ void FSTPVideoModuleWrapper::DisplayFrame(int frame_number) {
     }
 
     // Get frame info from simple index
-    const SimpleFrameInfo* frame_info = m_frame_index->GetFrameInfo(clamped);
-    if (!frame_info) {
+    SimpleFrameInfo frame_info;
+    if (!m_frame_index->GetFrameInfo(clamped, frame_info)) {
         if (debug_call_count <= 3) {
             std::cout << "[VIDEO] No frame info for frame " << clamped << std::endl;
         }
@@ -1607,7 +1610,7 @@ void FSTPVideoModuleWrapper::DisplayFrame(int frame_number) {
     // validated against nominal — a sub-frame mismatch let V2 return clamped±1 → the residual
     // proxy→full-res shift in motion. That info.time_ms path was a workaround for the OLD lagged
     // proxy ("2 frames forward"); the proxy is frame-exact now, so nominal is authoritative.
-    double timestamp = frame_info->time_seconds;
+    double timestamp = frame_info.time_seconds;
 
     // V2: Try streaming full-res decoder at slow speeds (≤1x including pause)
     // Get actual playback speed from audio module (not target speed)
@@ -1675,7 +1678,7 @@ void FSTPVideoModuleWrapper::DisplayFrame(int frame_number) {
                     // NOT against proxy decoded PTS. Proxy and original can have different
                     // PTS bases (systematic offset of up to 1 frame), so comparing against
                     // proxy PTS causes systematic V2 rejection → visible "frame deviation".
-                    double nominal_time = frame_info->time_seconds;
+                    double nominal_time = frame_info.time_seconds;
                     
                     // EXACT handoff: accept the V2 (full-res) frame only when it is the SAME frame
                     // the proxy is showing (within ½ frame). The proxy shows EXACTLY frame `clamped`
@@ -2758,6 +2761,10 @@ void FSTPVideoModuleWrapper::SetPosition(double position_seconds) {
     m_v2_cached_timestamp = -1.0;
 
     int frameNumber = m_frame_index->FindFrameByTime(position_seconds);
+    if (frameNumber < 0) {
+        // Index not ready: do NOT treat this as frame 0 — leave the playhead where it is.
+        return;
+    }
     frameNumber = std::max(0, std::min(frameNumber, static_cast<int>(m_frames->size()) - 1));
     NotifyDecodersOfFrameChange(frameNumber);
 }
@@ -2766,8 +2773,11 @@ double FSTPVideoModuleWrapper::GetPosition() const {
     if (!m_loaded || !m_frame_index) {
         return 0.0;
     }
-    const SimpleFrameInfo* frame = m_frame_index->GetFrameInfo(m_current_index.load());
-    return frame ? frame->time_seconds : 0.0;
+    SimpleFrameInfo frame;
+    if (m_frame_index->GetFrameInfo(m_current_index.load(), frame)) {
+        return frame.time_seconds;
+    }
+    return 0.0;
 }
 
 // Progressive scan functions removed

@@ -1,0 +1,3 @@
+#pragma once
+constexpr int LIBAVFORMAT_VERSION_MAJOR_MOCK = 60;
+#define LIBAVFORMAT_VERSION_MAJOR 60

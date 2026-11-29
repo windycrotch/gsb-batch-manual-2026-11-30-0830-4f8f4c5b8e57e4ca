@@ -2,9 +2,7 @@
 #include <iostream>
 #include <algorithm>
 #include <cctype>
-#include <iomanip>
 #include <cmath>
-#include <limits>
 
 extern "C" {
 #include <libavformat/version.h>
@@ -13,563 +11,267 @@ extern "C" {
 
 // Debug control: set to true to enable verbose logging
 static constexpr bool ENABLE_INDEX_DEBUG = false;
-static constexpr int kMaxSamplePackets = 20000;
-static constexpr int kMaxSampleFrames = 15000;
-static constexpr int kMaxIntraSamplePackets = 2000;
-static constexpr int kMaxIntraSampleFrames = 1500;
 
-void FSTPSimpleVideoIndex::Clear() {
-    m_frames.clear();
-    m_duration = 0.0;
-    m_frame_rate = 25.0;
-    m_time_base = {1, 25};
-    m_start_time = 0;
-    m_max_gop_size = 0;
-    m_intraframe_codec = false;
-    m_ready = false;
+// Hard safety cap: no real clip has more frames than this; protects against
+// corrupted duration metadata causing a giant allocation.
+static constexpr size_t kMaxReasonableFrames = 10'000'000;
+
+// ---------------------------------------------------------------------------
+// Per-build working context. Everything here is local to the BuildIndex() call;
+// nothing reader-visible is touched until FinalizeAndPublish() atomically swaps
+// the finished snapshot in.
+// ---------------------------------------------------------------------------
+struct FSTPSimpleVideoIndex::BuildContext {
+    std::string file_path;
+    uint64_t generation = 0;
+
+    AVFormatContext* fmt_ctx = nullptr;
+    int video_stream_idx = -1;
+
+    std::unique_ptr<SimpleIndexSnapshot> snapshot;
+
+    // Metadata scratch (copied into the snapshot on publish).
+    AVRational time_base = {1, 25};
+    int64_t start_time = 0;
+    double frame_rate = 25.0;
+    double duration = 0.0;
+    int width = 0;
+    int height = 0;
+    std::string codec_name;
+    bool intraframe_codec = false;
+};
+
+FSTPSimpleVideoIndex::FSTPSimpleVideoIndex() = default;
+
+FSTPSimpleVideoIndex::~FSTPSimpleVideoIndex() {
+    Clear();
 }
 
-bool FSTPSimpleVideoIndex::OpenFile(AVFormatContext** fmt_ctx, int* video_stream_idx) {
-    *fmt_ctx = nullptr;
-    *video_stream_idx = -1;
-    
-    // Open file
-    int ret = avformat_open_input(fmt_ctx, m_file_path.c_str(), nullptr, nullptr);
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+void FSTPSimpleVideoIndex::Clear() {
+    // Every in-flight build captured the previous generation and will stop at
+    // its next packet boundary without publishing (its snapshot is stale).
+    m_cancel_requested.store(true, std::memory_order_relaxed);
+    m_generation.fetch_add(1, std::memory_order_acq_rel);
+    m_build_progress.store(0.0, std::memory_order_relaxed);
+    m_snapshot.store(nullptr, std::memory_order_release);
+}
+
+void FSTPSimpleVideoIndex::CancelBuild() {
+    m_cancel_requested.store(true, std::memory_order_relaxed);
+}
+
+bool FSTPSimpleVideoIndex::BuildIndex(const std::string& video_file) {
+    // Retract the previous table FIRST: from this point on readers get explicit
+    // not-ready results, never the previous clip's frames. A fresh generation
+    // invalidates any build still running from an earlier call.
+    m_cancel_requested.store(true, std::memory_order_relaxed);
+    const uint64_t generation = m_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+    m_cancel_requested.store(false, std::memory_order_relaxed);
+    m_build_progress.store(0.0, std::memory_order_relaxed);
+    m_snapshot.store(nullptr, std::memory_order_release);
+
+    BuildContext ctx;
+    ctx.file_path = video_file;
+    ctx.generation = generation;
+    ctx.snapshot = std::make_unique<SimpleIndexSnapshot>();
+
+    auto aborted = [&]() {
+        return m_cancel_requested.load(std::memory_order_relaxed) ||
+               m_generation.load(std::memory_order_acquire) != generation;
+    };
+
+    if (!OpenFile(ctx)) {
+        // Object stays in the clean not-ready state — safe to BuildIndex again.
+        return false;
+    }
+
+    ExtractMetadata(ctx);
+
+    if (aborted()) {
+        avformat_close_input(&ctx.fmt_ctx);
+        return false;
+    }
+
+    // Fast path: synthesise the table from container index entries / stream
+    // metadata without scanning packets.
+    bool ok = BuildIndexFromStreamInfo(ctx);
+
+    if (!ok && ctx.intraframe_codec) {
+        ok = BuildIndexIntraframe(ctx);
+        avformat_close_input(&ctx.fmt_ctx);
+        if (ok) {
+            return FinalizeAndPublish(ctx, /*truncated=*/false);
+        }
+        // Fall through to a packet scan if the seek-sampling approach failed.
+        if (aborted()) {
+            return false;
+        }
+        if (!OpenFile(ctx)) {
+            return false;
+        }
+        ExtractMetadata(ctx);
+    } else if (ok) {
+        avformat_close_input(&ctx.fmt_ctx);
+        return FinalizeAndPublish(ctx, /*truncated=*/false);
+    }
+
+    // Default path: full packet scan, no sample caps — the table must cover the
+    // whole clip. Read errors (as opposed to clean EOF) are reported as
+    // truncation and the tail is extrapolated in FinalizeAndPublish().
+    ok = BuildIndexByPacketScan(ctx);
+    avformat_close_input(&ctx.fmt_ctx);
+
+    if (!ok) {
+        return false;  // cancellation, or no frames at all
+    }
+    return FinalizeAndPublish(ctx, ctx.snapshot->truncated);
+}
+
+// ---------------------------------------------------------------------------
+// File opening / metadata
+// ---------------------------------------------------------------------------
+
+bool FSTPSimpleVideoIndex::OpenFile(BuildContext& ctx) {
+    ctx.fmt_ctx = nullptr;
+    ctx.video_stream_idx = -1;
+
+    int ret = avformat_open_input(&ctx.fmt_ctx, ctx.file_path.c_str(), nullptr, nullptr);
     if (ret < 0) {
         char error_buf[AV_ERROR_MAX_STRING_SIZE];
         av_strerror(ret, error_buf, sizeof(error_buf));
-        // std::cerr << "[SimpleIndex] Failed to open file: " << error_buf << std::endl;
+        std::cerr << "[SimpleIndex] Failed to open file: " << error_buf << std::endl;
         return false;
     }
-    
-    // Analyze streams
-    ret = avformat_find_stream_info(*fmt_ctx, nullptr);
+
+    ret = avformat_find_stream_info(ctx.fmt_ctx, nullptr);
     if (ret < 0) {
         char error_buf[AV_ERROR_MAX_STRING_SIZE];
         av_strerror(ret, error_buf, sizeof(error_buf));
         std::cerr << "[SimpleIndex] Failed to find stream info: " << error_buf << std::endl;
-        avformat_close_input(fmt_ctx);
+        avformat_close_input(&ctx.fmt_ctx);
         return false;
     }
-    
-    // Find video stream
-    for (unsigned int i = 0; i < (*fmt_ctx)->nb_streams; i++) {
-        if ((*fmt_ctx)->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-            *video_stream_idx = i;
+
+    for (unsigned int i = 0; i < ctx.fmt_ctx->nb_streams; i++) {
+        if (ctx.fmt_ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            ctx.video_stream_idx = static_cast<int>(i);
             break;
         }
     }
-    
-    if (*video_stream_idx == -1) {
+
+    if (ctx.video_stream_idx == -1) {
         std::cerr << "[SimpleIndex] No video stream found" << std::endl;
-        avformat_close_input(fmt_ctx);
+        avformat_close_input(&ctx.fmt_ctx);
         return false;
     }
-    
-    if (ENABLE_INDEX_DEBUG) {
-        std::cout << "[SimpleIndex] File opened successfully, video stream: " << *video_stream_idx << std::endl;
-    }
+
     return true;
 }
 
-void FSTPSimpleVideoIndex::ExtractMetadata(AVFormatContext* fmt_ctx, int video_stream_idx) {
-    AVStream* video_stream = fmt_ctx->streams[video_stream_idx];
-    m_time_base = video_stream->time_base;
+void FSTPSimpleVideoIndex::ExtractMetadata(BuildContext& ctx) {
+    AVStream* video_stream = ctx.fmt_ctx->streams[ctx.video_stream_idx];
+    ctx.time_base = video_stream->time_base;
 
-    // CRITICAL: Get start_time of stream for calculating RELATIVE time
-    // Like in old decode.cpp - audio gives relative time, video should too
-    m_start_time = (video_stream->start_time != AV_NOPTS_VALUE) ? video_stream->start_time : 0;
+    // Stream start_time: every time we expose is RELATIVE to the clip head.
+    ctx.start_time = (video_stream->start_time != AV_NOPTS_VALUE) ? video_stream->start_time : 0;
 
-    if (ENABLE_INDEX_DEBUG && m_start_time != 0) {
-        double start_time_sec = m_start_time * av_q2d(m_time_base);
-        std::cout << "[SimpleIndex] Video stream start_time: " << m_start_time
-                  << " (" << start_time_sec << " seconds) - will use RELATIVE timestamps" << std::endl;
-    }
-
-    // Get frame rate
-    AVRational frame_rate = av_guess_frame_rate(fmt_ctx, video_stream, nullptr);
+    AVRational frame_rate = av_guess_frame_rate(ctx.fmt_ctx, video_stream, nullptr);
     if (frame_rate.num > 0 && frame_rate.den > 0) {
-        m_frame_rate = av_q2d(frame_rate);
+        ctx.frame_rate = av_q2d(frame_rate);
     } else {
-        m_frame_rate = 25.0; // fallback
+        ctx.frame_rate = 25.0;  // fallback
     }
-    
-    // Get video size and codec info
+
     AVCodecParameters* codec_params = video_stream->codecpar;
     if (codec_params) {
-        m_width = codec_params->width;
-        m_height = codec_params->height;
+        ctx.width = codec_params->width;
+        ctx.height = codec_params->height;
 
-        // Get codec name
         const AVCodec* codec = avcodec_find_decoder(codec_params->codec_id);
         if (codec && codec->long_name) {
-            m_codec_name = codec->long_name;
+            ctx.codec_name = codec->long_name;
         } else if (codec && codec->name) {
-            m_codec_name = codec->name;
+            ctx.codec_name = codec->name;
         } else {
-            m_codec_name = "Unknown";
+            ctx.codec_name = "Unknown";
         }
 
-        m_intraframe_codec = false;
+        ctx.intraframe_codec = false;
         switch (codec_params->codec_id) {
-            case AV_CODEC_ID_DNXHD:  // includes DNxHR variants
+            case AV_CODEC_ID_DNXHD:  // includes DNxHR family
             case AV_CODEC_ID_PRORES:
-                m_intraframe_codec = true;
+                ctx.intraframe_codec = true;
                 break;
             default:
                 break;
         }
 
-        if (!m_intraframe_codec) {
-            std::string codec_name_lower = m_codec_name;
+        if (!ctx.intraframe_codec) {
+            std::string codec_name_lower = ctx.codec_name;
             for (char& ch : codec_name_lower) {
                 ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             }
             if (codec_name_lower.find("dnx") != std::string::npos ||
                 codec_name_lower.find("prores") != std::string::npos) {
-                m_intraframe_codec = true;
+                ctx.intraframe_codec = true;
             }
         }
     }
 
-    // Get duration
-    if (fmt_ctx->duration != AV_NOPTS_VALUE) {
-        m_duration = fmt_ctx->duration / (double)AV_TIME_BASE;
+    if (ctx.fmt_ctx->duration != AV_NOPTS_VALUE) {
+        ctx.duration = ctx.fmt_ctx->duration / static_cast<double>(AV_TIME_BASE);
     } else if (video_stream->duration != AV_NOPTS_VALUE) {
-        m_duration = video_stream->duration * av_q2d(video_stream->time_base);
+        ctx.duration = video_stream->duration * av_q2d(video_stream->time_base);
     } else {
-        m_duration = 0.0;
+        ctx.duration = 0.0;
     }
 
     if (ENABLE_INDEX_DEBUG) {
-        std::cout << "[SimpleIndex] Metadata: " << m_width << "x" << m_height
-                  << ", " << m_frame_rate << " fps, " << m_duration << " seconds"
-                  << ", codec: " << m_codec_name << std::endl;
+        std::cout << "[SimpleIndex] Metadata: " << ctx.width << "x" << ctx.height
+                  << ", " << ctx.frame_rate << " fps, " << ctx.duration << " seconds"
+                  << ", start_time=" << ctx.start_time
+                  << ", codec: " << ctx.codec_name << std::endl;
     }
 }
 
-bool FSTPSimpleVideoIndex::BuildIndex(const std::string& video_file) {
-    Clear();
-    m_file_path = video_file;
-    
-    AVFormatContext* fmt_ctx = nullptr;
-    int video_stream_idx = -1;
-    
-    if (!OpenFile(&fmt_ctx, &video_stream_idx)) {
-        return false;
-    }
-    
-    ExtractMetadata(fmt_ctx, video_stream_idx);
+// ---------------------------------------------------------------------------
+// Fast path: table from container index entries (no packet scan)
+// ---------------------------------------------------------------------------
 
-    // Fast path: try to build index using stream metadata without full packet scan
-    if (BuildIndexFromStreamInfo(fmt_ctx, video_stream_idx)) {
-        avformat_close_input(&fmt_ctx);
-        return true;
-    }
-
-    if (m_intraframe_codec) {
-        bool ok = BuildIndexIntraframe(fmt_ctx, video_stream_idx);
-        avformat_close_input(&fmt_ctx);
-        return ok;
-    }
-    
-    // Reserve space for frames
-    size_t estimated_frames = (size_t)(m_duration * m_frame_rate);
-    if (estimated_frames > 0) {
-        m_frames.reserve(estimated_frames);
-    }
-    
-    if (ENABLE_INDEX_DEBUG) {
-        std::cout << "[SimpleIndex] Starting to read packets..." << std::endl;
-    }
-    
-    AVPacket* packet = av_packet_alloc();
-    if (!packet) {
-        std::cerr << "[SimpleIndex] Failed to allocate packet" << std::endl;
-        avformat_close_input(&fmt_ctx);
-        return false;
-    }
-    
-    int frame_count = 0;
-    int packet_count = 0;
-    const double time_base_seconds = av_q2d(m_time_base);
-    const double fallback_frame_step = (m_frame_rate > 0.0) ? (1.0 / m_frame_rate) : 0.0;
-    double last_frame_time = -std::numeric_limits<double>::infinity();
-    bool needs_sort = false;
-    constexpr double kTimeEpsilon = 1e-9;
-    
-    // Read all packets
-    const int frame_limit = m_intraframe_codec ? kMaxIntraSampleFrames : kMaxSampleFrames;
-    const int packet_limit = m_intraframe_codec ? kMaxIntraSamplePackets : kMaxSamplePackets;
-
-    bool sample_limit_reached = false;
-    int ret;
-    while ((ret = av_read_frame(fmt_ctx, packet)) >= 0) {
-        packet_count++;
-        
-        if (ENABLE_INDEX_DEBUG && packet_count <= 5) {
-            std::cout << "[SimpleIndex] Packet " << packet_count 
-                      << ": stream=" << packet->stream_index 
-                      << ", pts=" << packet->pts 
-                      << ", size=" << packet->size << std::endl;
-        }
-        
-        // Process only video packets
-        if (packet->stream_index == video_stream_idx) {
-            SimpleFrameInfo frame_info;
-            frame_info.frame_number = frame_count;
-            frame_info.pts = packet->pts;
-            frame_info.file_position = packet->pos;
-            bool packet_is_keyframe = (packet->flags & AV_PKT_FLAG_KEY) != 0;
-            if (m_intraframe_codec) {
-                packet_is_keyframe = true;
-            }
-            frame_info.is_keyframe = packet_is_keyframe;
-
-            // CRITICAL: Calculate RELATIVE time (like in old decode.cpp)
-            // Audio gives relative time from 0, video should match!
-            if (packet->pts != AV_NOPTS_VALUE) {
-                frame_info.time_seconds = (packet->pts - m_start_time) * time_base_seconds;
-            } else if (fallback_frame_step > 0.0) {
-                frame_info.time_seconds = frame_count * fallback_frame_step;
-            } else {
-                frame_info.time_seconds = static_cast<double>(frame_count);
-            }
-
-            if (!needs_sort) {
-                if (frame_count == 0) {
-                    last_frame_time = frame_info.time_seconds;
-                } else if (frame_info.time_seconds + kTimeEpsilon < last_frame_time) {
-                    needs_sort = true;
-                } else {
-                    last_frame_time = frame_info.time_seconds;
-                }
-            }
-            
-            // BuildIndex() called only when loading file
-            // in one thread, when object is not used by other threads
-            m_frames.push_back(frame_info);
-            
-            frame_count++;
-            
-            if (ENABLE_INDEX_DEBUG && frame_count % 1000 == 0) {
-                std::cout << "[SimpleIndex] Processed " << frame_count << " video frames..." << std::endl;
-            }
-
-            if (!sample_limit_reached && (frame_count >= frame_limit || packet_count >= packet_limit)) {
-                sample_limit_reached = true;
-                av_packet_unref(packet);
-                break;
-            }
-        }
-
-        av_packet_unref(packet);
-
-        if (sample_limit_reached) {
-            break;
-        }
-    }
-
-    av_packet_free(&packet);
-    if (sample_limit_reached) {
-        const double observed_span = (frame_count > 1)
-            ? (m_frames.back().time_seconds - m_frames.front().time_seconds)
-            : 0.0;
-        const double avg_step_from_frames = (frame_count > 1)
-            ? observed_span / static_cast<double>(frame_count - 1)
-            : 0.0;
-        const double fallback_step = (m_frame_rate > 0.0) ? (1.0 / m_frame_rate) : (1.0 / 25.0);
-        const double average_step = (avg_step_from_frames > 1e-9) ? avg_step_from_frames : fallback_step;
-        const double time_base_seconds = av_q2d(m_time_base);
-
-        int estimated_total_frames = static_cast<int>(std::llround(m_duration * (m_frame_rate > 0.0 ? m_frame_rate : 25.0)));
-        if (estimated_total_frames <= frame_count) {
-            estimated_total_frames = frame_count;
-        }
-
-        std::vector<int> keyframe_indices;
-        keyframe_indices.reserve(frame_count);
-        for (size_t i = 0; i < m_frames.size(); ++i) {
-            if (m_frames[i].is_keyframe) {
-                keyframe_indices.push_back(static_cast<int>(i));
-            }
-        }
-
-        int gop_interval = 0;
-        if (m_intraframe_codec) {
-            gop_interval = 1;
-        } else if (keyframe_indices.size() >= 2) {
-            long long interval_sum = 0;
-            for (size_t i = 1; i < keyframe_indices.size(); ++i) {
-                interval_sum += keyframe_indices[i] - keyframe_indices[i - 1];
-            }
-            gop_interval = static_cast<int>(std::llround(static_cast<double>(interval_sum) / (keyframe_indices.size() - 1)));
-        }
-        if (gop_interval <= 0) {
-            gop_interval = static_cast<int>(std::max(1.0, m_frame_rate > 0.0 ? std::round(m_frame_rate) : 1.0));
-        }
-
-        const size_t original_size = m_frames.size();
-        if (estimated_total_frames > frame_count) {
-            m_frames.resize(static_cast<size_t>(estimated_total_frames));
-        }
-
-        double current_time = (frame_count > 0) ? m_frames.back().time_seconds : 0.0;
-        int last_keyframe_idx = !keyframe_indices.empty() ? keyframe_indices.back() : (frame_count > 0 ? frame_count - 1 : 0);
-
-        for (size_t i = original_size; i < m_frames.size(); ++i) {
-            current_time += average_step;
-            auto& frame = m_frames[i];
-            frame.frame_number = static_cast<int>(i);
-            frame.time_seconds = std::min(current_time, m_duration);
-            frame.file_position = -1;
-            frame.pts = m_start_time + static_cast<int64_t>(std::llround(frame.time_seconds / time_base_seconds));
-
-            if (m_intraframe_codec) {
-                frame.is_keyframe = true;
-                last_keyframe_idx = static_cast<int>(i);
-            } else {
-                const int delta_from_last_key = static_cast<int>(i) - last_keyframe_idx;
-                if (delta_from_last_key >= gop_interval) {
-                    frame.is_keyframe = true;
-                    last_keyframe_idx = static_cast<int>(i);
-                } else {
-                    frame.is_keyframe = false;
-                }
-            }
-        }
-
-        frame_count = static_cast<int>(m_frames.size());
-    }
-    
-    avformat_close_input(&fmt_ctx);
-    
-    // Check result
-    if (!sample_limit_reached && ret < 0 && ret != AVERROR_EOF) {
-        char error_buf[AV_ERROR_MAX_STRING_SIZE];
-        av_strerror(ret, error_buf, sizeof(error_buf));
-        std::cerr << "[SimpleIndex] Read error: " << error_buf << std::endl;
-        return false;
-    }
-    
-    if (ENABLE_INDEX_DEBUG) {
-        std::cout << "[SimpleIndex] Completed: " << packet_count << " total packets, " 
-                  << frame_count << " video frames indexed" << std::endl;
-    }
-    
-    if (frame_count > 0) {
-        if (needs_sort) {
-            if (ENABLE_INDEX_DEBUG) {
-                std::cout << "[SimpleIndex] Sorting " << m_frames.size() << " frames by presentation time..." << std::endl;
-            }
-
-            std::sort(m_frames.begin(), m_frames.end(), [](const SimpleFrameInfo& a, const SimpleFrameInfo& b) {
-                return a.time_seconds < b.time_seconds;
-            });
-
-            for (size_t i = 0; i < m_frames.size(); ++i) {
-                m_frames[i].frame_number = static_cast<int>(i);
-            }
-
-            if (ENABLE_INDEX_DEBUG) {
-                std::cout << "[SimpleIndex] Frames sorted by presentation time for proper B-frame handling" << std::endl;
-            }
-        }
-
-        // GOP STRUCTURE DIAGNOSIS: Analyze GOP size to identify problematic files
-        int keyframe_count = 0;
-        int current_gop_size = 0;
-        int min_gop_size = std::numeric_limits<int>::max();
-        m_max_gop_size = 0;
-        int gop_sample_count = 0;
-        double gop_mean = 0.0;
-        double gop_m2 = 0.0;
-
-        for (const auto& frame : m_frames) {
-            current_gop_size++;
-            if (frame.is_keyframe) {
-                keyframe_count++;
-                if (current_gop_size > 1) {  // Skip first GOP (may be incomplete)
-                    const int gop_size = current_gop_size;
-                    m_max_gop_size = std::max(m_max_gop_size, gop_size);
-                    min_gop_size = std::min(min_gop_size, gop_size);
-
-                    gop_sample_count++;
-                    const double delta = gop_size - gop_mean;
-                    gop_mean += delta / gop_sample_count;
-                    const double delta2 = gop_size - gop_mean;
-                    gop_m2 += delta * delta2;
-                }
-                current_gop_size = 0;
-            }
-        }
-
-        if (ENABLE_INDEX_DEBUG && gop_sample_count > 0) {
-            const double stddev = (gop_sample_count > 0) ? std::sqrt(gop_m2 / gop_sample_count) : 0.0;
-
-            std::cout << "[SimpleIndex] GOP analysis: " << keyframe_count << " keyframes, "
-                      << gop_sample_count << " GOPs" << std::endl;
-            std::cout << "              GOP size: min=" << min_gop_size
-                      << ", max=" << m_max_gop_size
-                      << ", avg=" << std::fixed << std::setprecision(1) << gop_mean
-                      << ", stddev=" << std::setprecision(1) << stddev << std::endl;
-
-            if (m_max_gop_size > 100) {
-                std::cout << "              ⚠️  CRITICAL: Very large GOP detected (" << m_max_gop_size
-                          << " frames) - decoder will use adaptive margins" << std::endl;
-            } else if (m_max_gop_size > 50) {
-                std::cout << "              ⚠️  WARNING: Large GOP detected (" << m_max_gop_size
-                          << " frames) - decoder will use extended margins" << std::endl;
-            }
-
-            if (stddev > gop_mean * 0.5) {
-                std::cout << "              ⚠️  WARNING: Irregular GOP structure detected (high variance)"
-                          << " - frame timing may be unpredictable" << std::endl;
-            }
-        }
-
-        if (ENABLE_INDEX_DEBUG) {
-            std::cout << "[SimpleIndex] After sorting: ";
-            for (int i = 0; i < std::min(5, static_cast<int>(m_frames.size())); i++) {
-                std::cout << std::fixed << std::setprecision(3) << m_frames[i].time_seconds << "s";
-                if (i < 4 && i < static_cast<int>(m_frames.size()) - 1) std::cout << " → ";
-            }
-            std::cout << " (display order)" << std::endl;
-        }
-
-        m_ready = true;
-        return true;
-    }
-    
-    std::cerr << "[SimpleIndex] No video frames found" << std::endl;
-    return false;
-}
-
-const SimpleFrameInfo* FSTPSimpleVideoIndex::GetFrameInfo(int frame_number) const {
-    // NO LOCK: after m_ready=true vector is read-only, safe to read
-    if (frame_number >= 0 && frame_number < static_cast<int>(m_frames.size())) {
-        return &m_frames[frame_number];
-    }
-    return nullptr;
-}
-
-int FSTPSimpleVideoIndex::FindFrameByTime(double time_seconds) const {
-    // NO LOCK: after m_ready=true vector is read-only, safe to read
-    if (m_frames.empty()) {
-        return 0; // Return first frame if index empty
-    }
-
-    // Handle time before first frame
-    if (time_seconds <= m_frames[0].time_seconds) {
-        return 0;
-    }
-
-    // Handle time after last frame
-    if (time_seconds >= m_frames.back().time_seconds) {
-        return static_cast<int>(m_frames.size()) - 1;
-    }
-
-    // SIMPLE LOGIC like in old TapeXPlayer (decode.cpp):
-    // Find last frame where time <= target (NO bias, NO hysteresis)
-    // This worked stable last year - return to the proven approach
-    int bestMatchIndex = 0;
-    double maxTimeLessOrEqual = -1.0;
-
-    // Linear search - find last frame with time <= target
-    for (int i = 0; i < static_cast<int>(m_frames.size()); ++i) {
-        double current_time = m_frames[i].time_seconds;
-
-        if (current_time <= time_seconds) {
-            // Found frame where time <= target, update if it's later than previous
-            if (current_time >= maxTimeLessOrEqual) {
-                maxTimeLessOrEqual = current_time;
-                bestMatchIndex = i;
-            }
-        } else {
-            // Optimization: frames are sorted, if we passed target - can stop
-            break;
-        }
-    }
-
-    // Debug logging only if enabled
-    if (ENABLE_INDEX_DEBUG) {
-        static int log_counter = 0;
-        log_counter++;
-        bool should_log = (log_counter <= 10) || (log_counter % 100 == 0) ||
-                          (bestMatchIndex == 0 && time_seconds > 10.0);
-
-        if (should_log) {
-            std::cout << "[SimpleIndex] FindFrameByTime: target=" << std::fixed << std::setprecision(3)
-                      << time_seconds << "s, found frame " << bestMatchIndex
-                      << " (time=" << m_frames[bestMatchIndex].time_seconds << "s)";
-
-            if (bestMatchIndex == 0 && time_seconds > 10.0) {
-                std::cout << " ⚠️  SUSPICIOUS: Large time but returning frame 0!";
-                std::cout << "\n[DEBUG] First: " << m_frames[0].time_seconds << "s";
-                if (m_frames.size() > 1) {
-                    std::cout << ", Second: " << m_frames[1].time_seconds << "s";
-                }
-                if (m_frames.size() > 2) {
-                    std::cout << ", Last: " << m_frames.back().time_seconds << "s";
-                }
-            }
-            std::cout << std::endl;
-        }
-    }
-
-    return bestMatchIndex;
-}
-
-void FSTPSimpleVideoIndex::UpdateFrameTime(int frame_number, double time_seconds) {
-    // NO LOCK: this method is not used yet, but if it's used - data is atomic
-    if (frame_number >= 0 && frame_number < static_cast<int>(m_frames.size())) {
-        // Update frame time with data from decoder for precise synchronization
-        m_frames[frame_number].time_seconds = time_seconds;
-    }
-}
-
-bool FSTPSimpleVideoIndex::BuildIndexFromStreamInfo(AVFormatContext* fmt_ctx, int video_stream_idx) {
-    AVStream* video_stream = fmt_ctx->streams[video_stream_idx];
-    if (!video_stream) {
-        return false;
-    }
-
-    if (m_frame_rate <= 0.0) {
+bool FSTPSimpleVideoIndex::BuildIndexFromStreamInfo(BuildContext& ctx) {
+    AVStream* video_stream = ctx.fmt_ctx->streams[ctx.video_stream_idx];
+    if (!video_stream || ctx.frame_rate <= 0.0) {
         return false;
     }
 
     int64_t total_frames = video_stream->nb_frames;
     if (total_frames <= 0) {
-        total_frames = static_cast<int64_t>(std::llround(m_duration * m_frame_rate));
+        total_frames = static_cast<int64_t>(std::llround(ctx.duration * ctx.frame_rate));
     }
-
-    if (total_frames <= 0) {
+    if (total_frames <= 0 || total_frames > static_cast<int64_t>(kMaxReasonableFrames)) {
         return false;
     }
 
-    // Guard against unreasonable estimates (e.g., corrupted metadata)
-    constexpr int64_t kMaxReasonableFrames = 10'000'000;
-    if (total_frames > kMaxReasonableFrames) {
-        return false;
-    }
-
-    m_frames.clear();
-    m_frames.resize(static_cast<size_t>(total_frames));
-
-    const double time_step = 1.0 / m_frame_rate;
-    const double time_base_seconds = av_q2d(m_time_base);
+    const double time_step = 1.0 / ctx.frame_rate;
+    const double time_base_seconds = av_q2d(ctx.time_base);
     if (!(time_base_seconds > 0.0)) {
-        m_frames.clear();
         return false;
     }
 
+    std::vector<SimpleFrameInfo> frames(static_cast<size_t>(total_frames));
     for (int64_t i = 0; i < total_frames; ++i) {
-        auto& frame = m_frames[static_cast<size_t>(i)];
+        auto& frame = frames[static_cast<size_t>(i)];
         frame.frame_number = static_cast<int>(i);
-        frame.time_seconds = std::min(i * time_step, m_duration);
+        frame.time_seconds = i * time_step;
         frame.file_position = -1;
         frame.is_keyframe = false;
-        frame.pts = m_start_time + static_cast<int64_t>(std::llround(frame.time_seconds / time_base_seconds));
+        frame.sampled = false;
+        frame.pts = ctx.start_time +
+                    static_cast<int64_t>(std::llround(frame.time_seconds / time_base_seconds));
     }
 
     bool has_keyframe_info = false;
@@ -578,13 +280,12 @@ bool FSTPSimpleVideoIndex::BuildIndexFromStreamInfo(AVFormatContext* fmt_ctx, in
         has_keyframe_info = true;
         const AVIndexEntry* entries = video_stream->index_entries;
         const int entry_count = video_stream->nb_index_entries;
-
         for (int i = 0; i < entry_count; ++i) {
             const int64_t timestamp = entries[i].timestamp;
-            const double relative_seconds = (timestamp - m_start_time) * time_base_seconds;
-            int frame_idx = static_cast<int>(std::llround(relative_seconds * m_frame_rate));
+            const double relative_seconds = (timestamp - ctx.start_time) * time_base_seconds;
+            int frame_idx = static_cast<int>(std::llround(relative_seconds * ctx.frame_rate));
             frame_idx = std::clamp(frame_idx, 0, static_cast<int>(total_frames) - 1);
-            m_frames[static_cast<size_t>(frame_idx)].is_keyframe = true;
+            frames[static_cast<size_t>(frame_idx)].is_keyframe = true;
         }
     }
 #else
@@ -596,12 +297,11 @@ bool FSTPSimpleVideoIndex::BuildIndexFromStreamInfo(AVFormatContext* fmt_ctx, in
             if (!entry) {
                 continue;
             }
-
             const int64_t timestamp = entry->timestamp;
-            const double relative_seconds = (timestamp - m_start_time) * time_base_seconds;
-            int frame_idx = static_cast<int>(std::llround(relative_seconds * m_frame_rate));
+            const double relative_seconds = (timestamp - ctx.start_time) * time_base_seconds;
+            int frame_idx = static_cast<int>(std::llround(relative_seconds * ctx.frame_rate));
             frame_idx = std::clamp(frame_idx, 0, static_cast<int>(total_frames) - 1);
-            m_frames[static_cast<size_t>(frame_idx)].is_keyframe = true;
+            frames[static_cast<size_t>(frame_idx)].is_keyframe = true;
         }
     }
 #endif
@@ -611,7 +311,7 @@ bool FSTPSimpleVideoIndex::BuildIndexFromStreamInfo(AVFormatContext* fmt_ctx, in
         bool assume_all_i_frames = false;
         if (codecpar) {
             switch (codecpar->codec_id) {
-                case AV_CODEC_ID_DNXHD:      // includes DNxHR family
+                case AV_CODEC_ID_DNXHD:
                 case AV_CODEC_ID_PRORES:
                     assume_all_i_frames = true;
                     break;
@@ -619,119 +319,195 @@ bool FSTPSimpleVideoIndex::BuildIndexFromStreamInfo(AVFormatContext* fmt_ctx, in
                     break;
             }
         }
-
         if (assume_all_i_frames) {
-            for (auto& frame : m_frames) {
+            for (auto& frame : frames) {
                 frame.is_keyframe = true;
             }
             has_keyframe_info = true;
         } else {
-            m_frames.clear();
             return false;
         }
     }
 
-    if (!m_frames.empty() && !m_frames.front().is_keyframe) {
-        m_frames.front().is_keyframe = true;
+    if (!frames.empty() && !frames.front().is_keyframe) {
+        frames.front().is_keyframe = true;
     }
 
-    m_max_gop_size = 0;
-    int current_gop = 0;
-    for (const auto& frame : m_frames) {
-        current_gop++;
-        if (frame.is_keyframe) {
-            if (current_gop > 1) {
-                m_max_gop_size = std::max(m_max_gop_size, current_gop);
-            }
-            current_gop = 0;
-        }
-    }
-    if (current_gop > 0) {
-        m_max_gop_size = std::max(m_max_gop_size, current_gop);
-    }
-
-    if (ENABLE_INDEX_DEBUG) {
-        std::cout << "[SimpleIndex] Fast index build succeeded using stream metadata: "
-                  << m_frames.size() << " frames" << std::endl;
-    }
-
-    m_ready = true;
+    ctx.snapshot->frames = std::move(frames);
     return true;
 }
 
-bool FSTPSimpleVideoIndex::BuildIndexIntraframe(AVFormatContext* fmt_ctx, int video_stream_idx) {
-    const double time_base_seconds = av_q2d(m_time_base);
-    double fps = (m_frame_rate > 0.0) ? m_frame_rate : 25.0;
-    if (fps <= 0.0) {
-        fps = 25.0;
-    }
+// ---------------------------------------------------------------------------
+// Intraframe codecs (DNxHD/ProRes): synthetic table corrected at seek anchors
+// ---------------------------------------------------------------------------
 
-    int64_t estimated_frames = static_cast<int64_t>(std::llround(m_duration * fps));
+bool FSTPSimpleVideoIndex::BuildIndexIntraframe(BuildContext& ctx) {
+    const double time_base_seconds = av_q2d(ctx.time_base);
+    double fps = (ctx.frame_rate > 0.0) ? ctx.frame_rate : 25.0;
+
+    int64_t estimated_frames = static_cast<int64_t>(std::llround(ctx.duration * fps));
     if (estimated_frames <= 0) {
-        estimated_frames = static_cast<int64_t>(fps * std::max(1.0, m_duration));
+        estimated_frames = static_cast<int64_t>(fps * std::max(1.0, ctx.duration));
         if (estimated_frames <= 0) {
-            estimated_frames = static_cast<int64_t>(fps * 60.0); // fallback to 1 minute
+            estimated_frames = static_cast<int64_t>(fps * 60.0);  // fallback: 1 minute
         }
     }
-    const int64_t kMaxFrames = 2'000'000;
-    estimated_frames = std::clamp<int64_t>(estimated_frames, 1, kMaxFrames);
+    estimated_frames = std::clamp<int64_t>(estimated_frames, 1,
+                                           static_cast<int64_t>(kMaxReasonableFrames));
 
-    m_frames.clear();
-    m_frames.resize(static_cast<size_t>(estimated_frames));
-
+    std::vector<SimpleFrameInfo> frames(static_cast<size_t>(estimated_frames));
     const double time_step = 1.0 / fps;
-    for (size_t i = 0; i < m_frames.size(); ++i) {
-        auto& frame = m_frames[i];
+    for (size_t i = 0; i < frames.size(); ++i) {
+        auto& frame = frames[i];
         frame.frame_number = static_cast<int>(i);
-        frame.time_seconds = std::min(i * time_step, m_duration);
+        frame.time_seconds = i * time_step;
         frame.file_position = -1;
-        frame.is_keyframe = true;
-        frame.pts = m_start_time + static_cast<int64_t>(std::llround(frame.time_seconds / time_base_seconds));
+        frame.is_keyframe = true;  // every frame is independently decodable
+        frame.sampled = false;
+        frame.pts = ctx.start_time +
+                    static_cast<int64_t>(std::llround(frame.time_seconds / time_base_seconds));
     }
 
-    int sample_count = static_cast<int>(std::min<size_t>(m_frames.size(), 256));
-    if (sample_count <= 0) {
-        sample_count = 1;
-    }
-
+    const int sample_count = static_cast<int>(std::min<size_t>(frames.size(), 256));
     AVPacket* packet = av_packet_alloc();
     if (!packet) {
         return false;
     }
 
     for (int s = 0; s < sample_count; ++s) {
-        double ratio = (sample_count > 1) ? static_cast<double>(s) / static_cast<double>(sample_count - 1) : 0.0;
-        size_t frame_idx = std::min<size_t>(m_frames.size() - 1, static_cast<size_t>(std::llround(ratio * (m_frames.size() - 1))));
-        double sample_time = m_frames[frame_idx].time_seconds;
-        int64_t target_pts = m_start_time + static_cast<int64_t>(std::llround(sample_time / time_base_seconds));
+        if (m_cancel_requested.load(std::memory_order_relaxed) ||
+            m_generation.load(std::memory_order_acquire) != ctx.generation) {
+            av_packet_free(&packet);
+            return false;
+        }
 
-        if (av_seek_frame(fmt_ctx, video_stream_idx, target_pts, AVSEEK_FLAG_BACKWARD) < 0) {
+        double ratio = (sample_count > 1)
+                           ? static_cast<double>(s) / static_cast<double>(sample_count - 1)
+                           : 0.0;
+        size_t frame_idx = std::min<size_t>(
+            frames.size() - 1,
+            static_cast<size_t>(std::llround(ratio * (frames.size() - 1))));
+        double sample_time = frames[frame_idx].time_seconds;
+        int64_t target_pts =
+            ctx.start_time + static_cast<int64_t>(std::llround(sample_time / time_base_seconds));
+
+        if (av_seek_frame(ctx.fmt_ctx, ctx.video_stream_idx, target_pts,
+                          AVSEEK_FLAG_BACKWARD) < 0) {
             continue;
         }
 
         int tries = 0;
-        while (tries < 50 && av_read_frame(fmt_ctx, packet) >= 0) {
+        while (tries < 50 && av_read_frame(ctx.fmt_ctx, packet) >= 0) {
             ++tries;
-            if (packet->stream_index != video_stream_idx) {
+            if (packet->stream_index != ctx.video_stream_idx) {
                 av_packet_unref(packet);
                 continue;
             }
 
             double actual_time = sample_time;
             if (packet->pts != AV_NOPTS_VALUE) {
-                actual_time = (packet->pts - m_start_time) * time_base_seconds;
+                actual_time = (packet->pts - ctx.start_time) * time_base_seconds;
             } else if (packet->dts != AV_NOPTS_VALUE) {
-                actual_time = (packet->dts - m_start_time) * time_base_seconds;
+                actual_time = (packet->dts - ctx.start_time) * time_base_seconds;
+            }
+            if (ctx.duration > 0.0) {
+                actual_time = std::clamp(actual_time, 0.0, ctx.duration);
             }
 
-            actual_time = std::clamp(actual_time, 0.0, (m_duration > 0.0) ? m_duration : actual_time);
-
-            m_frames[frame_idx].time_seconds = actual_time;
-            m_frames[frame_idx].pts = packet->pts;
-            m_frames[frame_idx].file_position = packet->pos;
-            m_frames[frame_idx].is_keyframe = true;
-
+            frames[frame_idx].time_seconds = actual_time;
+            frames[frame_idx].pts = packet->pts;
+            frames[frame_idx].dts = packet->dts;
+            frames[frame_idx].file_position = packet->pos;
+            frames[frame_idx].is_keyframe = true;
+            frames[frame_idx].sampled = true;
             break;
+        }
+        av_packet_unref(packet);
+    }
+
+    av_packet_free(&packet);
+    ctx.snapshot->frames = std::move(frames);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Default path: full packet scan (no truncation cap)
+// ---------------------------------------------------------------------------
+
+bool FSTPSimpleVideoIndex::BuildIndexByPacketScan(BuildContext& ctx) {
+    auto& frames = ctx.snapshot->frames;
+
+    const size_t estimated =
+        std::min<size_t>(kMaxReasonableFrames,
+                         static_cast<size_t>(std::max(0.0, ctx.duration * ctx.frame_rate)));
+    if (estimated > 0) {
+        frames.reserve(estimated);
+    }
+
+    const double time_base_seconds = av_q2d(ctx.time_base);
+    const double fallback_frame_step = (ctx.frame_rate > 0.0) ? (1.0 / ctx.frame_rate) : 0.0;
+
+    AVPacket* packet = av_packet_alloc();
+    if (!packet) {
+        std::cerr << "[SimpleIndex] Failed to allocate packet" << std::endl;
+        return false;
+    }
+
+    int frame_count = 0;
+    int packet_count = 0;
+    bool read_error = false;
+    int ret = 0;
+
+    while (true) {
+        if (m_cancel_requested.load(std::memory_order_relaxed) ||
+            m_generation.load(std::memory_order_acquire) != ctx.generation) {
+            av_packet_free(&packet);
+            return false;
+        }
+
+        ret = av_read_frame(ctx.fmt_ctx, packet);
+        if (ret < 0) {
+            read_error = (ret != AVERROR_EOF);  // clean EOF is not truncation
+            break;
+        }
+        packet_count++;
+
+        if (packet->stream_index == ctx.video_stream_idx) {
+            if (static_cast<size_t>(frame_count) >= kMaxReasonableFrames) {
+                // Safety cap reached: treat the remainder as truncated.
+                av_packet_unref(packet);
+                read_error = true;
+                break;
+            }
+
+            SimpleFrameInfo frame_info;
+            frame_info.frame_number = frame_count;
+            frame_info.pts = packet->pts;
+            frame_info.dts = packet->dts;
+            frame_info.file_position = packet->pos;
+            frame_info.is_keyframe = (packet->flags & AV_PKT_FLAG_KEY) != 0;
+            frame_info.sampled = true;
+
+            // Relative display time (relative to clip head), with robust
+            // fallbacks for streams that lack PTS.
+            if (packet->pts != AV_NOPTS_VALUE) {
+                frame_info.time_seconds = (packet->pts - ctx.start_time) * time_base_seconds;
+            } else if (packet->dts != AV_NOPTS_VALUE) {
+                frame_info.time_seconds = (packet->dts - ctx.start_time) * time_base_seconds;
+            } else if (fallback_frame_step > 0.0) {
+                frame_info.time_seconds = frame_count * fallback_frame_step;
+            } else {
+                frame_info.time_seconds = static_cast<double>(frame_count);
+            }
+
+            frames.push_back(frame_info);
+            frame_count++;
+
+            if (frame_count % 5000 == 0) {
+                double denom = std::max(1.0, ctx.duration);
+                m_build_progress.store(std::clamp(frames.back().time_seconds / denom, 0.0, 0.99),
+                                       std::memory_order_relaxed);
+            }
         }
 
         av_packet_unref(packet);
@@ -739,21 +515,261 @@ bool FSTPSimpleVideoIndex::BuildIndexIntraframe(AVFormatContext* fmt_ctx, int vi
 
     av_packet_free(&packet);
 
-    double last_time = 0.0;
-    for (size_t i = 0; i < m_frames.size(); ++i) {
-        auto& frame = m_frames[i];
-        if (i == 0) {
-            last_time = frame.time_seconds;
-        } else {
-            if (frame.time_seconds + 1e-9 < last_time) {
-                frame.time_seconds = last_time;
-            } else {
-                last_time = frame.time_seconds;
-            }
+    if (read_error && ret != AVERROR_EOF) {
+        char error_buf[AV_ERROR_MAX_STRING_SIZE];
+        av_strerror(ret, error_buf, sizeof(error_buf));
+        std::cerr << "[SimpleIndex] Packet scan stopped before EOF: " << error_buf
+                  << " — index tail will be extrapolated" << std::endl;
+    }
+
+    if (frames.empty()) {
+        std::cerr << "[SimpleIndex] No video frames found" << std::endl;
+        return false;
+    }
+
+    ctx.snapshot->truncated = read_error;
+    if (ENABLE_INDEX_DEBUG) {
+        std::cout << "[SimpleIndex] Packet scan: " << packet_count << " packets, "
+                  << frames.size() << " video frames"
+                  << (read_error ? " (truncated)" : " (EOF)") << std::endl;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Shared finalisation: display order, monotonic time, tail, publication
+// ---------------------------------------------------------------------------
+
+bool FSTPSimpleVideoIndex::FinalizeAndPublish(BuildContext& ctx, bool truncated) {
+    auto& snapshot = ctx.snapshot;
+    auto& frames = snapshot->frames;
+
+    if (frames.empty()) {
+        return false;
+    }
+    if (m_cancel_requested.load(std::memory_order_relaxed) ||
+        m_generation.load(std::memory_order_acquire) != ctx.generation) {
+        return false;
+    }
+
+    const double time_base_seconds = av_q2d(ctx.time_base);
+    const double fallback_step = (ctx.frame_rate > 0.0) ? (1.0 / ctx.frame_rate) : (1.0 / 25.0);
+
+    // --- 1. Display order --------------------------------------------------
+    // Packet order is decode order (DTS); with B-frames it differs from display
+    // order. stable_sort on the relative presentation time undoes the reordering
+    // while keeping decode order for identical timestamps, so duplicate
+    // timestamps can never make a frame drift to a different number.
+    std::stable_sort(frames.begin(), frames.end(),
+                     [](const SimpleFrameInfo& a, const SimpleFrameInfo& b) {
+                         return a.time_seconds < b.time_seconds;
+                     });
+
+    // --- 2. Monotonic, clip-relative time ----------------------------------
+    // Clamp negative lead-in to 0 and enforce non-decreasing times; equal
+    // timestamps receive a deterministic sub-frame nudge so the table is
+    // strictly increasing (the nudge is far below one frame period and never
+    // crosses a neighbour).
+    double prev_time = 0.0;
+    for (size_t i = 0; i < frames.size(); ++i) {
+        double t = frames[i].time_seconds;
+        if (t < 0.0) {
+            t = 0.0;
+        }
+        if (i > 0 && t <= prev_time) {
+            const double epsilon = std::max(1e-9, fallback_step * 1e-6);
+            t = prev_time + epsilon;
+        }
+        frames[i].time_seconds = t;
+        prev_time = t;
+    }
+
+    // --- 3. Extrapolated tail when the scan was truncated ------------------
+    // Only real packets carry keyframe marks; fabricated frames are never
+    // marked as keyframes so seeks still land on real anchor points.
+    const size_t scanned_count = frames.size();
+    size_t expected_total = 0;
+    if (truncated && ctx.duration > 0.0 && ctx.frame_rate > 0.0) {
+        const double estimated = std::llround(ctx.duration * ctx.frame_rate);
+        if (estimated >= 0.0 && estimated <= static_cast<double>(kMaxReasonableFrames)) {
+            expected_total = static_cast<size_t>(estimated);
         }
     }
 
-    m_max_gop_size = 1;
-    m_ready = true;
+    if (expected_total > scanned_count && expected_total <= kMaxReasonableFrames) {
+        double observed_step = 0.0;
+        if (scanned_count > 1) {
+            observed_step =
+                (frames.back().time_seconds - frames.front().time_seconds) /
+                static_cast<double>(scanned_count - 1);
+        }
+        const double step = (observed_step > 1e-9) ? observed_step : fallback_step;
+        const double tail_epsilon = std::max(1e-9, step * 1e-6);
+
+        double current_time = frames.back().time_seconds;
+        frames.reserve(expected_total);
+        for (size_t i = scanned_count; i < expected_total; ++i) {
+            current_time += step;
+            if (ctx.duration > 0.0 && current_time > ctx.duration) {
+                // Do not pile duplicate times onto the duration boundary: keep
+                // the tail strictly increasing even past the reported duration.
+                current_time = frames.back().time_seconds + tail_epsilon;
+            }
+
+            SimpleFrameInfo frame;
+            frame.frame_number = static_cast<int>(i);
+            frame.time_seconds = current_time;
+            frame.file_position = -1;
+            frame.is_keyframe = false;
+            frame.sampled = false;
+            frame.dts = AV_NOPTS_VALUE;
+            if (time_base_seconds > 0.0) {
+                frame.pts = ctx.start_time +
+                            static_cast<int64_t>(std::llround(current_time / time_base_seconds));
+            } else {
+                frame.pts = AV_NOPTS_VALUE;
+            }
+            frames.push_back(frame);
+        }
+
+        std::cout << "[SimpleIndex] Truncated scan: extrapolated "
+                  << (frames.size() - scanned_count) << " tail frames ("
+                  << scanned_count << " sampled → " << frames.size() << " total)" << std::endl;
+    }
+
+    // --- 4. Re-number in display order -------------------------------------
+    for (size_t i = 0; i < frames.size(); ++i) {
+        frames[i].frame_number = static_cast<int>(i);
+    }
+
+    // First displayed frame is always a valid seek anchor.
+    frames.front().is_keyframe = true;
+
+    // --- 5. GOP statistics over REAL keyframes only ------------------------
+    int max_gop = 0;
+    int current_gop = 0;
+    for (const auto& frame : frames) {
+        current_gop++;
+        if (frame.is_keyframe) {
+            max_gop = std::max(max_gop, current_gop);
+            current_gop = 0;
+        }
+    }
+    if (current_gop > 0) {
+        max_gop = std::max(max_gop, current_gop);
+    }
+
+    // --- 6. Metadata into the snapshot -------------------------------------
+    snapshot->time_base = ctx.time_base;
+    snapshot->start_time = ctx.start_time;
+    snapshot->frame_rate = ctx.frame_rate;
+    snapshot->width = ctx.width;
+    snapshot->height = ctx.height;
+    snapshot->codec_name = ctx.codec_name;
+    snapshot->max_gop_size = max_gop;
+    snapshot->truncated = truncated;
+
+    // The exposed duration must cover the whole table; never shrink below the
+    // last frame's display time.
+    snapshot->duration = std::max(ctx.duration, frames.back().time_seconds);
+
+    // --- 7. Atomic publication ---------------------------------------------
+    if (m_cancel_requested.load(std::memory_order_relaxed) ||
+        m_generation.load(std::memory_order_acquire) != ctx.generation) {
+        return false;
+    }
+
+    auto published = std::shared_ptr<const SimpleIndexSnapshot>(snapshot.release());
+    m_snapshot.store(published, std::memory_order_release);
+    m_build_progress.store(1.0, std::memory_order_relaxed);
+
+    if (ENABLE_INDEX_DEBUG) {
+        std::cout << "[SimpleIndex] Published " << published->frames.size()
+                  << " frames, duration " << published->duration << "s, max GOP "
+                  << published->max_gop_size << std::endl;
+    }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+size_t FSTPSimpleVideoIndex::GetTotalFrames() const {
+    auto snapshot = m_snapshot.load(std::memory_order_acquire);
+    return snapshot ? snapshot->frames.size() : 0;
+}
+
+double FSTPSimpleVideoIndex::GetDuration() const {
+    auto snapshot = m_snapshot.load(std::memory_order_acquire);
+    return snapshot ? snapshot->duration : 0.0;
+}
+
+double FSTPSimpleVideoIndex::GetFrameRate() const {
+    auto snapshot = m_snapshot.load(std::memory_order_acquire);
+    return snapshot ? snapshot->frame_rate : 0.0;
+}
+
+int FSTPSimpleVideoIndex::GetWidth() const {
+    auto snapshot = m_snapshot.load(std::memory_order_acquire);
+    return snapshot ? snapshot->width : 0;
+}
+
+int FSTPSimpleVideoIndex::GetHeight() const {
+    auto snapshot = m_snapshot.load(std::memory_order_acquire);
+    return snapshot ? snapshot->height : 0;
+}
+
+std::string FSTPSimpleVideoIndex::GetCodecName() const {
+    auto snapshot = m_snapshot.load(std::memory_order_acquire);
+    return snapshot ? snapshot->codec_name : std::string();
+}
+
+int FSTPSimpleVideoIndex::GetMaxGopSize() const {
+    auto snapshot = m_snapshot.load(std::memory_order_acquire);
+    return snapshot ? snapshot->max_gop_size : 0;
+}
+
+bool FSTPSimpleVideoIndex::GetFrameInfo(int frame_number, SimpleFrameInfo& out_info) const {
+    return SnapshotFrameInfo(m_snapshot.load(std::memory_order_acquire), frame_number, out_info);
+}
+
+bool FSTPSimpleVideoIndex::SnapshotFrameInfo(
+    const std::shared_ptr<const SimpleIndexSnapshot>& snapshot,
+    int frame_number, SimpleFrameInfo& out_info) {
+    if (!snapshot || frame_number < 0 ||
+        frame_number >= static_cast<int>(snapshot->frames.size())) {
+        return false;
+    }
+    out_info = snapshot->frames[static_cast<size_t>(frame_number)];
+    return true;
+}
+
+int FSTPSimpleVideoIndex::FindFrameByTime(double time_seconds) const {
+    return SnapshotFindFrameByTime(m_snapshot.load(std::memory_order_acquire), time_seconds);
+}
+
+int FSTPSimpleVideoIndex::SnapshotFindFrameByTime(
+    const std::shared_ptr<const SimpleIndexSnapshot>& snapshot, double time_seconds) {
+    if (!snapshot || snapshot->frames.empty()) {
+        // Explicit not-ready / empty result — never masquerade as frame 0.
+        return -1;
+    }
+
+    const auto& frames = snapshot->frames;
+
+    if (time_seconds < 0.0 || time_seconds <= frames.front().time_seconds) {
+        return 0;
+    }
+    if (time_seconds >= frames.back().time_seconds) {
+        return static_cast<int>(frames.size()) - 1;
+    }
+
+    // Last frame with time_seconds <= target. The table is strictly increasing
+    // after finalisation, so upper_bound gives an exact answer in O(log n).
+    auto it = std::upper_bound(
+        frames.begin(), frames.end(), time_seconds,
+        [](double value, const SimpleFrameInfo& frame) { return value < frame.time_seconds; });
+    int index = static_cast<int>(it - frames.begin()) - 1;
+    return std::clamp(index, 0, static_cast<int>(frames.size()) - 1);
 }
