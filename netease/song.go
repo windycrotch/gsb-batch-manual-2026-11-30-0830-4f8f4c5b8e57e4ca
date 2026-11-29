@@ -2,6 +2,7 @@ package netease
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/guohuiyuan/music-lib/model"
 	"strconv"
@@ -14,11 +15,17 @@ func Parse(link string) (*model.Song, error) { return defaultNetease.Parse(link)
 
 // Search 搜索歌曲。
 func (n *Netease) Search(keyword string) ([]model.Song, error) {
-	body, err := n.cloudSearch(keyword, 1, 10)
+	account := n.accountSnapshot()
+	body, err := n.cloudSearchWithAccount(account, keyword, 1, 10)
 	if err != nil {
 		return nil, err
 	}
+	return parseSearchSongs(body, account, n)
+}
 
+// parseSearchSongs 解析搜索响应。VIP 过滤沿用同一个账号快照，避免判断身份
+// 和实际请求使用不同的 Cookie。
+func parseSearchSongs(body []byte, account neteaseAccount, n *Netease) ([]model.Song, error) {
 	var resp struct {
 		Code   int `json:"code"`
 		Result struct {
@@ -59,7 +66,7 @@ func (n *Netease) Search(keyword string) ([]model.Song, error) {
 	}
 
 	var songs []model.Song
-	isVip, _ := n.IsVipAccount()
+	isVip, _ := n.isVipAccountWithAccount(account)
 
 	for _, item := range resp.Result.Songs {
 		// 非 VIP 账号跳过不可用的歌曲。
@@ -125,6 +132,10 @@ func (n *Netease) Parse(link string) (*model.Song, error) {
 
 	songs, err := n.fetchSongsBatch([]string{songID})
 	if err != nil {
+		// 单曲详情缺失说明歌曲不存在，保留原有语义；其余失败原样暴露。
+		if errors.Is(err, errNeteaseDetailIncomplete) && len(songID) > 0 {
+			return nil, errNeteaseSongNotFound
+		}
 		return nil, fmt.Errorf("fetch song detail failed: %w", err)
 	}
 	if len(songs) == 0 {

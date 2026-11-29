@@ -74,7 +74,12 @@
 ```go
 n := netease.New(os.Getenv("NETEASE_COOKIE")) // 自动补齐客户端标识
 options, err := n.AvailableQualityOptions()   // 按账号实际权益返回，最高可用音质排在最前
+n.SetCookie(newCookie)                        // 切换账号：旧账号的 VIP 状态、档位与下载地址缓存立即失效
 ```
+
+`AvailableQualityOptions` 先探测固定探测曲；固定曲拿不到任何档位时会退到搜索关键词再取几首歌继续探测。探测按档位从高到低、档位内逐首尝试，只要有一首歌成功就说明该档位可用，不会因为某首歌的接口临时拒绝就把整条低档位阶梯判成不可用。探测结果按 Cookie 归属缓存 10 分钟，过期、`SetCookie` 切换账号或判定失效后，下一次调用会重新走真实请求。
+
+歌单解析会先取 ID 列表，再按每批 500 首拉取详情。某一批在有限次重试后仍失败、或接口返回的歌曲少于请求数量时，`GetPlaylistSongs` / `ParsePlaylist` 会返回明确错误而不是静默漏歌，调用方不会把半截歌单当成完整结果。
 
 ## Soda 扫码登录
 

@@ -21,22 +21,30 @@ func (n *Netease) GetDownloadURL(s *model.Song) (string, error) {
 // GetDownloadURLWithQuality 解析指定的音质档位。选择器不会静默降级会员档位，
 // 只有 auto 才会选择更低档位。
 func (n *Netease) GetDownloadURLWithQuality(s *model.Song, quality string) (string, error) {
+	return n.getDownloadURLWithQualityWithAccount(n.accountSnapshot(), s, quality)
+}
+
+func (n *Netease) getDownloadURLWithQualityWithAccount(account neteaseAccount, s *model.Song, quality string) (string, error) {
 	normalized, ok := model.NormalizeAudioQuality(quality)
 	if !ok {
 		return "", fmt.Errorf("unsupported netease audio quality: %s", quality)
 	}
 	if normalized == model.AudioQualityAuto {
 		levels := preferredDownloadLevels(s)
-		return n.getDownloadURL(s, levels, true)
+		return n.getDownloadURLWithAccount(account, s, levels, true)
 	}
 	levels, ok := neteaseLevelsForQuality(string(normalized))
 	if !ok {
 		return "", fmt.Errorf("unsupported netease audio quality: %s", quality)
 	}
-	return n.getDownloadURL(s, levels, false)
+	return n.getDownloadURLWithAccount(account, s, levels, false)
 }
 
 func (n *Netease) getDownloadURL(s *model.Song, levels []string, allowFallback bool) (string, error) {
+	return n.getDownloadURLWithAccount(n.accountSnapshot(), s, levels, allowFallback)
+}
+
+func (n *Netease) getDownloadURLWithAccount(account neteaseAccount, s *model.Song, levels []string, allowFallback bool) (string, error) {
 	if s == nil {
 		return "", errors.New("song is nil")
 	}
@@ -49,7 +57,10 @@ func (n *Netease) getDownloadURL(s *model.Song, levels []string, allowFallback b
 		songID = s.Extra["song_id"]
 	}
 
-	if cached, ok := n.getCachedDownloadURL(songID, strings.Join(levels, ",")); ok {
+	// 冻结账号：缓存键、缓存写入以及本次所有请求都使用同一份 Cookie 快照，
+	// 避免并发切换 Cookie 时把 A 账号的地址写进 B 账号的缓存里。
+	levelsKey := strings.Join(levels, ",")
+	if cached, ok := n.getCachedDownloadURL(account, songID, levelsKey); ok {
 		if cached.ext != "" {
 			s.Ext = cached.ext
 		}
@@ -57,7 +68,7 @@ func (n *Netease) getDownloadURL(s *model.Song, levels []string, allowFallback b
 	}
 
 	for _, level := range levels {
-		url, ext, bitrate, actualLevel, err := n.getEAPIDownloadURL(songID, level)
+		url, ext, bitrate, actualLevel, err := n.getEAPIDownloadURL(account, songID, level)
 		if err == nil && url != "" {
 			requestedLevel, ok := neteaseQualityForLevel(level)
 			if !ok {
@@ -68,7 +79,7 @@ func (n *Netease) getDownloadURL(s *model.Song, levels []string, allowFallback b
 				continue
 			}
 			s.Ext = ext
-			n.setCachedDownloadURL(songID, strings.Join(levels, ","), url, s.Ext)
+			n.setCachedDownloadURL(account, songID, levelsKey, url, s.Ext)
 			return url, nil
 		}
 	}
@@ -110,11 +121,11 @@ func (n *Netease) getDownloadURL(s *model.Song, levels []string, allowFallback b
 	headers := []utils.RequestOption{
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
-		utils.WithHeader("Cookie", n.cookie),
+		utils.WithHeader("Cookie", account.cookie),
 		utils.WithRandomIPHeader(),
 	}
 
-	body, err := utils.Post(DownloadAPI, strings.NewReader(form.Encode()), headers...)
+	body, err := n.httpPost(DownloadAPI, strings.NewReader(form.Encode()), headers...)
 	if err != nil {
 		return "", err
 	}
@@ -139,6 +150,6 @@ func (n *Netease) getDownloadURL(s *model.Song, levels []string, allowFallback b
 			expectedBr,
 		)
 	}
-	n.setCachedDownloadURL(songID, strings.Join(levels, ","), resp.Data[0].URL, s.Ext)
+	n.setCachedDownloadURL(account, songID, levelsKey, resp.Data[0].URL, s.Ext)
 	return resp.Data[0].URL, nil
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strconv"
 	"strings"
@@ -30,9 +31,83 @@ const (
 )
 
 type Netease struct {
-	cookie                string
-	isVipCache            *bool
-	availableQualityCache []model.AudioQualityOption
+	// mu 保护 cookie 和按账号归属的实例缓存。每次对外调用开始时取一份账号
+	// 快照，后续的请求头与缓存键都来自同一份快照：并发切换 Cookie 时，一个
+	// 请求不会把自己账号的结果写进另一个账号的缓存槽。
+	mu                           sync.Mutex
+	cookie                       string
+	isVipCache                   *bool
+	isVipCacheAccount            string
+	isVipCacheExpires            time.Time
+	availableQualityCache        []model.AudioQualityOption
+	availableQualityCacheAccount string
+	availableQualityCacheExpires time.Time
+
+	// post/now 是可注入的测试接缝，生产环境为 nil，分别回落到 utils.Post 和
+	// time.Now。
+	post neteasePostFunc
+	now  func() time.Time
+}
+
+// neteasePostFunc 与 utils.Post 的签名一致，便于在本地样例中替换真实网络。
+type neteasePostFunc func(url string, body io.Reader, opts ...utils.RequestOption) ([]byte, error)
+
+// neteaseAccount 是一次调用使用的账号快照。cookie 用于请求头，key 是它的
+// 稳定哈希，用作所有按账号隔离的缓存键。
+type neteaseAccount struct {
+	cookie string
+	key    string
+}
+
+func newNeteaseAccount(cookie string) neteaseAccount {
+	return neteaseAccount{cookie: cookie, key: utils.MD5(cookie)}
+}
+
+// accountSnapshot 在调用开始处冻结当前 Cookie，供本次调用全程使用。
+func (n *Netease) accountSnapshot() neteaseAccount {
+	n.mu.Lock()
+	cookie := n.cookie
+	n.mu.Unlock()
+	return newNeteaseAccount(cookie)
+}
+
+// SetCookie 更新实例的登录 Cookie。切换账号时丢弃实例上按旧账号建立的 VIP
+// 状态、音质档位缓存，避免把旧账号的探测结果当成新账号的能力。
+func (n *Netease) SetCookie(cookie string) {
+	normalized := withClientIdentity(cookie)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.cookie == normalized {
+		return
+	}
+	n.cookie = normalized
+	n.isVipCache = nil
+	n.isVipCacheAccount = ""
+	n.isVipCacheExpires = time.Time{}
+	n.availableQualityCache = nil
+	n.availableQualityCacheAccount = ""
+	n.availableQualityCacheExpires = time.Time{}
+}
+
+// Cookie 返回当前请求使用的 Cookie（已补齐客户端标识）。
+func (n *Netease) Cookie() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.cookie
+}
+
+func (n *Netease) currentTime() time.Time {
+	if n.now != nil {
+		return n.now()
+	}
+	return time.Now()
+}
+
+func (n *Netease) httpPost(url string, body io.Reader, opts ...utils.RequestOption) ([]byte, error) {
+	if n.post != nil {
+		return n.post(url, body, opts...)
+	}
+	return utils.Post(url, body, opts...)
 }
 
 type neteaseLinkKind string
@@ -51,6 +126,8 @@ var (
 	errNeteaseInvalidAlbumLink = errors.New("invalid netease album link")
 	errNeteaseInvalidListLink  = errors.New("invalid netease playlist link")
 	errNeteaseSongNotFound     = errors.New("netease song not found")
+	// errNeteaseDetailIncomplete 表示歌曲详情接口没有返回请求中的全部歌曲。
+	errNeteaseDetailIncomplete = errors.New("netease song detail response incomplete")
 )
 
 type cachedDownloadURL struct {
@@ -64,6 +141,8 @@ type cachedVIPStatus struct {
 	expiresAt time.Time
 }
 
+// downloadURLCache 是进程级共享的下载地址缓存。键里包含 Cookie 哈希，因此不同
+// 账号之间天然隔离；同一账号在 Cookie 变化后也不会命中原先的地址。
 var downloadURLCache = struct {
 	sync.Mutex
 	items map[string]cachedDownloadURL
@@ -77,47 +156,48 @@ var vipStatusCache = struct {
 const downloadURLCacheTTL = 10 * time.Minute
 const vipStatusCacheTTL = 10 * time.Minute
 
+// availableQualityCacheTTL 限制实例上探测结果的复用时长，过期后重新走真实
+// 播放接口确认当前账号权益。
+const availableQualityCacheTTL = 10 * time.Minute
+
 // New 创建网易云客户端。Cookie 会保留调用方的登录字段，并在缺失时补上高档
 // 音质需要的 PC 客户端标识；调用方传入的 os/appver 不会被覆盖。
 func New(cookie string) *Netease { return &Netease{cookie: withClientIdentity(cookie)} }
 
 var defaultNetease = New("")
 
-func (n *Netease) vipStatusCacheKey() string {
-	return utils.MD5(n.cookie)
-}
-
-func (n *Netease) getCachedVIPStatus() (bool, bool) {
-	key := n.vipStatusCacheKey()
-	now := time.Now()
+func (n *Netease) getCachedVIPStatus(account neteaseAccount) (bool, bool) {
+	now := n.currentTime()
 
 	vipStatusCache.Lock()
 	defer vipStatusCache.Unlock()
 
-	item, ok := vipStatusCache.items[key]
+	item, ok := vipStatusCache.items[account.key]
 	if !ok {
 		return false, false
 	}
-	if now.After(item.expiresAt) {
-		delete(vipStatusCache.items, key)
+	if !now.Before(item.expiresAt) {
+		delete(vipStatusCache.items, account.key)
 		return false, false
 	}
 	return item.isVip, true
 }
 
-func (n *Netease) setCachedVIPStatus(isVip bool) {
-	key := n.vipStatusCacheKey()
-
+func (n *Netease) setCachedVIPStatus(account neteaseAccount, isVip bool) {
 	vipStatusCache.Lock()
 	defer vipStatusCache.Unlock()
-	vipStatusCache.items[key] = cachedVIPStatus{
+	vipStatusCache.items[account.key] = cachedVIPStatus{
 		isVip:     isVip,
-		expiresAt: time.Now().Add(vipStatusCacheTTL),
+		expiresAt: n.currentTime().Add(vipStatusCacheTTL),
 	}
 }
 
 // cloudSearch 调用共享的网易云搜索接口。
 func (n *Netease) cloudSearch(keyword string, searchType int, limit int) ([]byte, error) {
+	return n.cloudSearchWithAccount(n.accountSnapshot(), keyword, searchType, limit)
+}
+
+func (n *Netease) cloudSearchWithAccount(account neteaseAccount, keyword string, searchType int, limit int) ([]byte, error) {
 	payload := map[string]interface{}{
 		"s":      keyword,
 		"type":   searchType,
@@ -134,11 +214,11 @@ func (n *Netease) cloudSearch(keyword string, searchType int, limit int) ([]byte
 	headers := []utils.RequestOption{
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
-		utils.WithHeader("Cookie", n.cookie),
+		utils.WithHeader("Cookie", account.cookie),
 		utils.WithRandomIPHeader(),
 	}
 
-	return utils.Post(SearchAPI, strings.NewReader(form.Encode()), headers...)
+	return n.httpPost(SearchAPI, strings.NewReader(form.Encode()), headers...)
 }
 
 // joinArtistNames 拼接用于展示的歌手名。
@@ -148,6 +228,7 @@ func joinArtistNames(names []string) string {
 
 // fetchAlbumDetail 返回专辑信息和歌曲。
 func (n *Netease) fetchAlbumDetail(albumID string) (*model.Playlist, []model.Song, error) {
+	account := n.accountSnapshot()
 	reqData := map[string]interface{}{
 		"csrf_token": "",
 	}
@@ -160,11 +241,11 @@ func (n *Netease) fetchAlbumDetail(albumID string) (*model.Playlist, []model.Son
 	headers := []utils.RequestOption{
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
-		utils.WithHeader("Cookie", n.cookie),
+		utils.WithHeader("Cookie", account.cookie),
 		utils.WithRandomIPHeader(),
 	}
 
-	body, err := utils.Post(fmt.Sprintf(AlbumAPI, albumID), strings.NewReader(form.Encode()), headers...)
+	body, err := n.httpPost(fmt.Sprintf(AlbumAPI, albumID), strings.NewReader(form.Encode()), headers...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -306,6 +387,7 @@ func (n *Netease) fetchPlaylistDetail(playlistID string) (*model.Playlist, []mod
 // fetchPlaylistDetailLimited 获取歌单信息和歌曲。
 // maxSongs 限制抓取的歌曲数量（0 表示不限制）。
 func (n *Netease) fetchPlaylistDetailLimited(playlistID string, maxSongs int) (*model.Playlist, []model.Song, error) {
+	account := n.accountSnapshot()
 	reqData := map[string]interface{}{
 		"id":         playlistID,
 		"n":          0, // 0表示不直接返回详情，我们只需要ID列表
@@ -320,11 +402,11 @@ func (n *Netease) fetchPlaylistDetailLimited(playlistID string, maxSongs int) (*
 	headers := []utils.RequestOption{
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
-		utils.WithHeader("Cookie", n.cookie),
+		utils.WithHeader("Cookie", account.cookie),
 		utils.WithRandomIPHeader(),
 	}
 
-	body, err := utils.Post(PlaylistAPI, strings.NewReader(form.Encode()), headers...)
+	body, err := n.httpPost(PlaylistAPI, strings.NewReader(form.Encode()), headers...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -377,8 +459,9 @@ func (n *Netease) fetchPlaylistDetailLimited(playlistID string, maxSongs int) (*
 		allIDs = allIDs[:maxSongs]
 	}
 
-	// 分批获取歌曲详情。
-	var allSongs []model.Song
+	// 分批获取歌曲详情。任何一批在有限次重试后仍然失败，都必须让调用方
+	// 看到错误，而不是把缺了若干首的半截歌单当成完整结果返回。
+	allSongs := make([]model.Song, 0, len(allIDs))
 	batchSize := 500
 	for i := 0; i < len(allIDs); i += batchSize {
 		end := i + batchSize
@@ -387,17 +470,40 @@ func (n *Netease) fetchPlaylistDetailLimited(playlistID string, maxSongs int) (*
 		}
 
 		batchIDs := allIDs[i:end]
-		batchSongs, err := n.fetchSongsBatch(batchIDs)
-		if err == nil {
-			allSongs = append(allSongs, batchSongs...)
+		batchSongs, err := n.fetchSongsBatchWithAccount(account, batchIDs)
+		if err != nil {
+			return playlist, nil, fmt.Errorf(
+				"netease playlist %s song detail batch [%d:%d] failed after %d attempts: %w",
+				playlistID, i, end, neteaseSongDetailMaxAttempts, err,
+			)
 		}
+		allSongs = append(allSongs, batchSongs...)
 	}
 
 	return playlist, allSongs, nil
 }
 
+// neteaseSongDetailMaxAttempts 是单批歌曲详情的最大尝试次数（含首次）。
+const neteaseSongDetailMaxAttempts = 3
+
 // fetchSongsBatch 分批获取歌曲详情。
 func (n *Netease) fetchSongsBatch(songIDs []string) ([]model.Song, error) {
+	return n.fetchSongsBatchWithAccount(n.accountSnapshot(), songIDs)
+}
+
+func (n *Netease) fetchSongsBatchWithAccount(account neteaseAccount, songIDs []string) ([]model.Song, error) {
+	var lastErr error
+	for attempt := 0; attempt < neteaseSongDetailMaxAttempts; attempt++ {
+		songs, err := n.fetchSongsBatchOnce(account, songIDs)
+		if err == nil {
+			return songs, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (n *Netease) fetchSongsBatchOnce(account neteaseAccount, songIDs []string) ([]model.Song, error) {
 	if len(songIDs) == 0 {
 		return nil, nil
 	}
@@ -424,16 +530,17 @@ func (n *Netease) fetchSongsBatch(songIDs []string) ([]model.Song, error) {
 	headers := []utils.RequestOption{
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
-		utils.WithHeader("Cookie", n.cookie),
+		utils.WithHeader("Cookie", account.cookie),
 		utils.WithRandomIPHeader(),
 	}
 
-	body, err := utils.Post(DetailAPI, strings.NewReader(form.Encode()), headers...)
+	body, err := n.httpPost(DetailAPI, strings.NewReader(form.Encode()), headers...)
 	if err != nil {
 		return nil, err
 	}
 
 	var resp struct {
+		Code  int `json:"code"`
 		Songs []struct {
 			ID   int64  `json:"id"`
 			Name string `json:"name"`
@@ -450,6 +557,29 @@ func (n *Netease) fetchSongsBatch(songIDs []string) ([]model.Song, error) {
 
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, err
+	}
+	if resp.Code != 200 {
+		return nil, fmt.Errorf("netease song detail api error code: %d", resp.Code)
+	}
+	// 详情接口对不存在的 ID 会返回空列表。若整批都没有结果而请求的 ID 不为空，
+	// 这说明这一批没有拿到可信数据，按失败处理，避免静默丢歌。
+	if len(resp.Songs) == 0 {
+		return nil, errNeteaseDetailIncomplete
+	}
+	// 响应里缺了请求 ID 中的任何一首，都意味着这一批数据不完整；同样按失败
+	// 处理，宁可让调用方收到明确错误，也不返回短一截的歌单。
+	requested := make(map[string]struct{}, len(songIDs))
+	for _, id := range songIDs {
+		requested[id] = struct{}{}
+	}
+	for _, item := range resp.Songs {
+		delete(requested, strconv.FormatInt(item.ID, 10))
+	}
+	if len(requested) > 0 {
+		return nil, fmt.Errorf(
+			"%w: %d of %d requested songs missing",
+			errNeteaseDetailIncomplete, len(requested), len(songIDs),
+		)
 	}
 
 	var songs []model.Song
@@ -564,13 +694,14 @@ func isDigits(value string) bool {
 	return true
 }
 
-func (n *Netease) downloadURLCacheKey(songID string, levels string) string {
-	return songID + ":" + levels + ":" + utils.MD5(n.cookie)
+// downloadURLCacheKey 把账号哈希嵌进缓存键：不同 Cookie 的下载地址互不复用。
+func downloadURLCacheKey(account neteaseAccount, songID string, levels string) string {
+	return songID + ":" + levels + ":" + account.key
 }
 
-func (n *Netease) getCachedDownloadURL(songID string, levels string) (cachedDownloadURL, bool) {
-	key := n.downloadURLCacheKey(songID, levels)
-	now := time.Now()
+func (n *Netease) getCachedDownloadURL(account neteaseAccount, songID string, levels string) (cachedDownloadURL, bool) {
+	key := downloadURLCacheKey(account, songID, levels)
+	now := n.currentTime()
 
 	downloadURLCache.Lock()
 	defer downloadURLCache.Unlock()
@@ -579,25 +710,25 @@ func (n *Netease) getCachedDownloadURL(songID string, levels string) (cachedDown
 	if !ok {
 		return cachedDownloadURL{}, false
 	}
-	if now.After(item.expiresAt) {
+	if !now.Before(item.expiresAt) {
 		delete(downloadURLCache.items, key)
 		return cachedDownloadURL{}, false
 	}
 	return item, true
 }
 
-func (n *Netease) setCachedDownloadURL(songID string, levels string, url string, ext string) {
+func (n *Netease) setCachedDownloadURL(account neteaseAccount, songID string, levels string, url string, ext string) {
 	if strings.TrimSpace(url) == "" {
 		return
 	}
-	key := n.downloadURLCacheKey(songID, levels)
+	key := downloadURLCacheKey(account, songID, levels)
 
 	downloadURLCache.Lock()
 	defer downloadURLCache.Unlock()
 	downloadURLCache.items[key] = cachedDownloadURL{
 		url:       url,
 		ext:       ext,
-		expiresAt: time.Now().Add(downloadURLCacheTTL),
+		expiresAt: n.currentTime().Add(downloadURLCacheTTL),
 	}
 }
 
@@ -628,7 +759,7 @@ func preferredDownloadLevels(s *model.Song) []string {
 }
 
 // getEAPIDownloadURL 获取下载地址，以及描述实际返回音频流的元数据。
-func (n *Netease) getEAPIDownloadURL(songID string, quality string) (string, string, int, string, error) {
+func (n *Netease) getEAPIDownloadURL(account neteaseAccount, songID string, quality string) (string, string, int, string, error) {
 	idNum, err := strconv.Atoi(songID)
 	if err != nil {
 		return "", "", 0, "", fmt.Errorf("invalid song id: %v", err)
@@ -658,11 +789,11 @@ func (n *Netease) getEAPIDownloadURL(songID string, quality string) (string, str
 	headers := []utils.RequestOption{
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
-		utils.WithHeader("Cookie", n.cookie),
+		utils.WithHeader("Cookie", account.cookie),
 		utils.WithRandomIPHeader(),
 	}
 
-	body, err := utils.Post(DownloadEAPI, strings.NewReader(form.Encode()), headers...)
+	body, err := n.httpPost(DownloadEAPI, strings.NewReader(form.Encode()), headers...)
 	if err != nil {
 		return "", "", 0, "", err
 	}

@@ -23,6 +23,7 @@ func (n *Netease) GetLyrics(s *model.Song) (string, error) {
 	if s.Extra != nil && s.Extra["song_id"] != "" {
 		songID = s.Extra["song_id"]
 	}
+	account := n.accountSnapshot()
 
 	reqData := map[string]interface{}{
 		"csrf_token": "",
@@ -41,12 +42,12 @@ func (n *Netease) GetLyrics(s *model.Song) (string, error) {
 	headers := []utils.RequestOption{
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
-		utils.WithHeader("Cookie", n.cookie),
+		utils.WithHeader("Cookie", account.cookie),
 		utils.WithRandomIPHeader(),
 	}
 
 	lyricAPI := "https://music.163.com/weapi/song/lyric"
-	body, err := utils.Post(lyricAPI, strings.NewReader(form.Encode()), headers...)
+	body, err := n.httpPost(lyricAPI, strings.NewReader(form.Encode()), headers...)
 	if err != nil {
 		return "", err
 	}

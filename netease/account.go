@@ -10,18 +10,25 @@ import (
 
 // IsVipAccount 报告当前账号是否为 VIP。
 func (n *Netease) IsVipAccount() (bool, error) {
-	if n.isVipCache != nil {
-		return *n.isVipCache, nil
-	}
+	return n.isVipAccountWithAccount(n.accountSnapshot())
+}
 
-	if n.cookie == "" {
-		isVip := false
-		n.isVipCache = &isVip
+func (n *Netease) isVipAccountWithAccount(account neteaseAccount) (bool, error) {
+	n.mu.Lock()
+	if n.isVipCache != nil && n.isVipCacheAccount == account.key && n.currentTime().Before(n.isVipCacheExpires) {
+		isVip := *n.isVipCache
+		n.mu.Unlock()
+		return isVip, nil
+	}
+	n.mu.Unlock()
+
+	if account.cookie == "" {
+		n.rememberVIPStatus(account, false)
 		return false, nil
 	}
 
-	if cached, ok := n.getCachedVIPStatus(); ok {
-		n.isVipCache = &cached
+	if cached, ok := n.getCachedVIPStatus(account); ok {
+		n.rememberVIPStatus(account, cached)
 		return cached, nil
 	}
 
@@ -37,11 +44,11 @@ func (n *Netease) IsVipAccount() (bool, error) {
 	headers := []utils.RequestOption{
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
-		utils.WithHeader("Cookie", n.cookie),
+		utils.WithHeader("Cookie", account.cookie),
 		utils.WithRandomIPHeader(),
 	}
 
-	body, err := utils.Post(UserAccountAPI, strings.NewReader(form.Encode()), headers...)
+	body, err := n.httpPost(UserAccountAPI, strings.NewReader(form.Encode()), headers...)
 	if err != nil {
 		return false, fmt.Errorf("failed to fetch user account info: %w", err)
 	}
@@ -58,7 +65,18 @@ func (n *Netease) IsVipAccount() (bool, error) {
 	}
 
 	isVip := resp.Code == 200 && resp.Profile.VipType != 0
-	n.isVipCache = &isVip
-	n.setCachedVIPStatus(isVip)
+	n.rememberVIPStatus(account, isVip)
+	n.setCachedVIPStatus(account, isVip)
 	return isVip, nil
+}
+
+// rememberVIPStatus 把结果按发起请求时的账号哈希归档。读取时只在该哈希与
+// 当前账号一致时命中，因此并发切 Cookie 后旧账号的结果不会被新账号复用。
+func (n *Netease) rememberVIPStatus(account neteaseAccount, isVip bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	value := isVip
+	n.isVipCache = &value
+	n.isVipCacheAccount = account.key
+	n.isVipCacheExpires = n.currentTime().Add(vipStatusCacheTTL)
 }

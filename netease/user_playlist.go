@@ -12,7 +12,8 @@ import (
 )
 
 func (n *Netease) GetUserPlaylists(page, limit int) ([]model.Playlist, error) {
-	if strings.TrimSpace(n.cookie) == "" {
+	account := n.accountSnapshot()
+	if strings.TrimSpace(account.cookie) == "" {
 		return nil, fmt.Errorf("netease user playlists require cookie")
 	}
 	if page < 1 {
@@ -33,10 +34,10 @@ func (n *Netease) GetUserPlaylists(page, limit int) ([]model.Playlist, error) {
 	accountForm := url.Values{}
 	accountForm.Set("params", accountParams)
 	accountForm.Set("encSecKey", accountEncSecKey)
-	accountBody, err := utils.Post(UserAccountAPI, strings.NewReader(accountForm.Encode()),
+	accountBody, err := n.httpPost(UserAccountAPI, strings.NewReader(accountForm.Encode()),
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
-		utils.WithHeader("Cookie", n.cookie),
+		utils.WithHeader("Cookie", account.cookie),
 		utils.WithRandomIPHeader(),
 	)
 	if err != nil {
@@ -68,10 +69,10 @@ func (n *Netease) GetUserPlaylists(page, limit int) ([]model.Playlist, error) {
 	form := url.Values{}
 	form.Set("params", params)
 	form.Set("encSecKey", encSecKey)
-	body, err := utils.Post(UserPlaylistAPI, strings.NewReader(form.Encode()),
+	body, err := n.httpPost(UserPlaylistAPI, strings.NewReader(form.Encode()),
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
-		utils.WithHeader("Cookie", n.cookie),
+		utils.WithHeader("Cookie", account.cookie),
 		utils.WithRandomIPHeader(),
 	)
 	if err != nil {

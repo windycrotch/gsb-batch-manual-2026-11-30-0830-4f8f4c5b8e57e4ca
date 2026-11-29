@@ -36,10 +36,10 @@ func GetHotSongs(limit int) ([]model.Song, error) {
 
 // GetTopLists 获取网易云音乐全部排行榜（榜单目录，无需登录）。
 func (n *Netease) GetTopLists() ([]model.TopList, error) {
-	body, err := utils.Post(TopListAPI, strings.NewReader(""),
+	body, err := n.httpPost(TopListAPI, strings.NewReader(""),
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
-		utils.WithHeader("Cookie", n.cookie),
+		utils.WithHeader("Cookie", n.accountSnapshot().cookie),
 		utils.WithRandomIPHeader(),
 	)
 	if err != nil {

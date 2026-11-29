@@ -122,7 +122,7 @@ func (n *Netease) GetRecommendedPlaylists() ([]model.Playlist, error) {
 		utils.WithRandomIPHeader(),
 	}
 
-	body, err := utils.Post(RecommendedPlaylistAPI, strings.NewReader(form.Encode()), headers...)
+	body, err := n.httpPost(RecommendedPlaylistAPI, strings.NewReader(form.Encode()), headers...)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +190,7 @@ func (n *Netease) GetPlaylistCategories() ([]model.PlaylistCategory, error) {
 	form.Set("params", params)
 	form.Set("encSecKey", encSecKey)
 
-	body, err := utils.Post(PlaylistCategoryAPI, strings.NewReader(form.Encode()),
+	body, err := n.httpPost(PlaylistCategoryAPI, strings.NewReader(form.Encode()),
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
 		utils.WithRandomIPHeader(),
@@ -280,7 +280,7 @@ func (n *Netease) GetCategoryPlaylists(categoryID string, page, limit int) ([]mo
 	form.Set("params", params)
 	form.Set("encSecKey", encSecKey)
 
-	body, err := utils.Post(CategoryPlaylistAPI, strings.NewReader(form.Encode()),
+	body, err := n.httpPost(CategoryPlaylistAPI, strings.NewReader(form.Encode()),
 		utils.WithHeader("Referer", Referer),
 		utils.WithHeader("Content-Type", "application/x-www-form-urlencoded"),
 		utils.WithRandomIPHeader(),
