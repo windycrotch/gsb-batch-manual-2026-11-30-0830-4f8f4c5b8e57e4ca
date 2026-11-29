@@ -123,30 +123,50 @@ func (rdm *RedisDatabaseManager) Dequeue(queueName string, workerId string) (ite
 		}
 	}
 
-	ids, zPopMinError := rdm.Redis.ZPopMin(ctx, waiting, 1).Result()
-	if zPopMinError != nil {
-		return item, zPopMinError
-	}
+	// Skip any waiting entry that already reached a terminal state. This keeps
+	// an item that exhausted its retries (or a stale waiting member left behind
+	// by it) from ever being picked up and processed again.
+	for {
+		ids, zPopMinError := rdm.Redis.ZPopMin(ctx, waiting, 1).Result()
+		if zPopMinError != nil {
+			return item, zPopMinError
+		}
 
-	if len(ids) <= 0 {
-		return item, errors.New("there is no items in waiting queue")
-	}
+		if len(ids) <= 0 {
+			return item, errors.New("there is no items in waiting queue")
+		}
 
-	var itemID = strings.Split(ids[0].Member.(string), ":")[1]
-	itemAsJsonString, hGetError := rdm.Redis.HGet(ctx, items, itemID).Result()
+		var itemID = strings.Split(ids[0].Member.(string), ":")[1]
+		itemAsJsonString, hGetError := rdm.Redis.HGet(ctx, items, itemID).Result()
+		if hGetError != nil {
+			return item, hGetError
+		}
+
+		jsonParserError := json.Unmarshal([]byte(itemAsJsonString), &item)
+		if jsonParserError != nil {
+			return item, jsonParserError
+		}
+
+		if rdm._isTerminalStatus(ctx, status, item.ID) {
+			continue
+		}
+
+		rdm.Redis.HSet(ctx, status, item.ID, string(data.QueueStatusWorking))
+		rdm.Redis.HSet(ctx, worker, item.ID, workerId)
+
+		return item, nil
+	}
+}
+
+// _isTerminalStatus reports whether the given item is already failed or
+// finished and therefore must not be processed again.
+func (rdm *RedisDatabaseManager) _isTerminalStatus(ctx context.Context, status string, itemID string) bool {
+	itemStatus, hGetError := rdm.Redis.HGet(ctx, status, itemID).Result()
 	if hGetError != nil {
-		return item, hGetError
+		return false
 	}
 
-	jsonParserError := json.Unmarshal([]byte(itemAsJsonString), &item)
-	if jsonParserError != nil {
-		return item, jsonParserError
-	}
-
-	rdm.Redis.HSet(ctx, status, item.ID, "working")
-	rdm.Redis.HSet(ctx, worker, item.ID, workerId)
-
-	return item, nil
+	return itemStatus == string(data.QueueStatusFailed) || itemStatus == string(data.QueueStatusFinished)
 }
 
 // Failed change item status to failed.

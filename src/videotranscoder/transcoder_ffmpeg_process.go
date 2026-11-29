@@ -32,6 +32,7 @@ type FfmpegProgressingMonitor struct {
 	stopSignal               chan interface{}
 	waitGroup                sync.WaitGroup
 	engine                   *FfmpegTranscoderEngine
+	stopOnce                 sync.Once
 }
 
 // NewFfmpegProgressingMonitor start listen for ffmpeg processing events.
@@ -41,7 +42,7 @@ func NewFfmpegProgressingMonitor(ffmpegTranscoderEngine FfmpegTranscoderEngine) 
 		"ffmpeg_progressing_monitor",
 		"started",
 		map[string]interface{}{
-			"task_id":                    ffmpegTranscoderEngine._queueable.ID,
+			"task_id":                    ffmpegTranscoderEngine._taskID(),
 			"video_transcoder_worker_id": ffmpegTranscoderEngine._videoTranscoderWorkerID,
 			"ffmpeg_handler":             ffmpegTranscoderEngine._taskPayload.VideoTranscoder.Output.Handler,
 		},
@@ -57,7 +58,17 @@ func NewFfmpegProgressingMonitor(ffmpegTranscoderEngine FfmpegTranscoderEngine) 
 	ffmpegProcessingListener, err := net.Listen("tcp", addr)
 
 	if err != nil {
-		panic(err)
+		// a busy progress listener must not take the whole worker down; the
+		// task can still be transcoded without live progress reporting.
+		ffmpegTranscoderEngine.Logger.Error(
+			"ffmpeg_progressing_monitor",
+			fmt.Sprintf("cannot start ffmpeg progress listener: %v", err.Error()),
+			map[string]interface{}{
+				"task_id":                    ffmpegTranscoderEngine._taskID(),
+				"video_transcoder_worker_id": ffmpegTranscoderEngine._videoTranscoderWorkerID,
+			},
+		)
+		return fpm
 	}
 
 	fpm.ffmpegProcessingListener = ffmpegProcessingListener
@@ -94,31 +105,49 @@ func (fpm *FfmpegProgressingMonitor) _listenForFfmpegConnections() {
 
 // StopMonitoringFfmpegProgress stops the listener and waits for all goroutines to finish.
 func (fpm *FfmpegProgressingMonitor) StopMonitoringFfmpegProgress() {
-	close(fpm.stopSignal)
+	fpm.stopOnce.Do(func() {
+		close(fpm.stopSignal)
 
-	_ = fpm.ffmpegProcessingListener.Close()
+		if fpm.ffmpegProcessingListener != nil {
+			_ = fpm.ffmpegProcessingListener.Close()
+			fpm.waitGroup.Wait()
+		}
 
-	fpm.waitGroup.Wait()
-
-	fpm.engine.Logger.Debug(
-		"ffmpeg_progressing_monitor",
-		"stopped",
-		map[string]interface{}{
-			"task_id":                    fpm.engine._queueable.ID,
-			"video_transcoder_worker_id": fpm.engine._videoTranscoderWorkerID,
-			"ffmpeg_handler":             fpm.engine._taskPayload.VideoTranscoder.Output.Handler,
-		},
-	)
+		fpm.engine.Logger.Debug(
+			"ffmpeg_progressing_monitor",
+			"stopped",
+			map[string]interface{}{
+				"task_id":                    fpm.engine._taskID(),
+				"video_transcoder_worker_id": fpm.engine._videoTranscoderWorkerID,
+				"ffmpeg_handler":             fpm.engine._taskPayload.VideoTranscoder.Output.Handler,
+			},
+		)
+	})
 }
 
 // _handleFfmpegEvents calculates processing progress, and send real-time updates with the processing status.
 func (fpm *FfmpegProgressingMonitor) _handleFfmpegEvents(ffmpegProcessingConnection net.Conn) {
 
+	// progress reporting is best effort; a malformed ffmpeg progress line must
+	// never crash the worker process, so this goroutine recovers on its own.
+	defer func() {
+		if r := recover(); r != nil {
+			fpm.engine.Logger.Error(
+				"ffmpeg_progressing_monitor",
+				fmt.Sprintf("we got panic while reading ffmpeg progress: %v", r),
+				map[string]interface{}{
+					"task_id":                    fpm.engine._taskID(),
+					"video_transcoder_worker_id": fpm.engine._videoTranscoderWorkerID,
+				},
+			)
+		}
+	}()
+
 	fpm.engine.Logger.Debug(
 		"ffmpeg_progressing_monitor",
 		fmt.Sprintf("new connection: %v", ffmpegProcessingConnection.LocalAddr().String()),
 		map[string]interface{}{
-			"task_id":                    fpm.engine._queueable.ID,
+			"task_id":                    fpm.engine._taskID(),
 			"video_transcoder_worker_id": fpm.engine._videoTranscoderWorkerID,
 			"ffmpeg_handler":             fpm.engine._taskPayload.VideoTranscoder.Output.Handler,
 		},
@@ -132,7 +161,7 @@ func (fpm *FfmpegProgressingMonitor) _handleFfmpegEvents(ffmpegProcessingConnect
 				"ffmpeg_progressing_monitor",
 				fmt.Sprintf("error when closing connection: %v", err.Error()),
 				map[string]interface{}{
-					"task_id":                    fpm.engine._queueable.ID,
+					"task_id":                    fpm.engine._taskID(),
 					"video_transcoder_worker_id": fpm.engine._videoTranscoderWorkerID,
 					"ffmpeg_handler":             fpm.engine._taskPayload.VideoTranscoder.Output.Handler,
 				},
@@ -190,7 +219,7 @@ func (fpm *FfmpegProgressingMonitor) _handleFfmpegEvents(ffmpegProcessingConnect
 
 		duration := fpm.engine._inputVideoInformation.Format.Duration()
 
-		data["task_id"] = fpm.engine._queueable.ID
+		data["task_id"] = fpm.engine._taskID()
 
 		data["duration"] = duration.Microseconds()
 
@@ -201,7 +230,7 @@ func (fpm *FfmpegProgressingMonitor) _handleFfmpegEvents(ffmpegProcessingConnect
 				"ffmpeg_progressing_monitor",
 				fmt.Sprintf("error when send processing event to stream: %v", err.Error()),
 				map[string]interface{}{
-					"task_id":                    fpm.engine._queueable.ID,
+					"task_id":                    fpm.engine._taskID(),
 					"video_transcoder_worker_id": fpm.engine._videoTranscoderWorkerID,
 					"ffmpeg_handler":             fpm.engine._taskPayload.VideoTranscoder.Output.Handler,
 				},
@@ -212,13 +241,13 @@ func (fpm *FfmpegProgressingMonitor) _handleFfmpegEvents(ffmpegProcessingConnect
 			"ffmpeg_progressing_monitor",
 			fmt.Sprintf(
 				"[task_id=%v] [trancoder_worker_id=%v] [ffmpeg_handler=%v] %v",
-				fpm.engine._queueable.ID,
+				fpm.engine._taskID(),
 				fpm.engine._videoTranscoderWorkerID,
 				fpm.engine._taskPayload.VideoTranscoder.Output.Handler,
 				data,
 			),
 			map[string]interface{}{
-				"task_id":                    fpm.engine._queueable.ID,
+				"task_id":                    fpm.engine._taskID(),
 				"video_transcoder_worker_id": fpm.engine._videoTranscoderWorkerID,
 				"ffmpeg_handler":             fpm.engine._taskPayload.VideoTranscoder.Output.Handler,
 				"data":                       data,

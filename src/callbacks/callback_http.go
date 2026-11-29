@@ -42,6 +42,9 @@ type HttpCallbackManager struct {
 	_queueName       string
 	_queueable       *data.Queueable
 	_callbackPayload *data.Callback
+	// _finalized shows that the current callback already reached a terminal
+	// state and must not be re-queued or re-sent.
+	_finalized bool
 }
 
 // StartCallbackManager start callback worker who listen for new callbacks
@@ -93,30 +96,43 @@ func (hcm *HttpCallbackManager) StartCallbackManager(ctx context.Context) {
 				},
 			)
 
-			hcm._send(callback)
+			// An item that already exhausted its retries is marked failed and
+			// skipped by Dequeue, so it is never delivered again here.
+			hcm._sendSafely(callback)
 		}
 	}
+}
+
+// _sendSafely wraps _send so an unexpected panic can never terminate the
+// callback worker and leave the queue unprocessed.
+func (hcm *HttpCallbackManager) _sendSafely(item data.Queueable) {
+	defer func() {
+		if r := recover(); r != nil {
+			jsonData, _ := json.Marshal(r)
+			hcm.Logger.Error(
+				"http_callback_manager.send",
+				fmt.Sprintf("we got panic: %v", string(jsonData)),
+				map[string]interface{}{
+					"callback_id":        item.ID,
+					"callback_worker_id": hcm.workerId,
+				},
+			)
+
+			if hcm._queueable != nil && hcm._queueable.ID == item.ID && !hcm._finalized {
+				hcm._failed(errors.New(string(jsonData)))
+			}
+		}
+	}()
+
+	hcm._send(item)
 }
 
 // _send trying to send callback
 func (hcm *HttpCallbackManager) _send(item data.Queueable) {
 	hcm._queueable = &item
-
-	//recover from panic
-	defer func() {
-		if r := recover(); r != nil {
-			jsonData, _ := json.Marshal(r)
-			hcm._failed(errors.New(string(jsonData)))
-			hcm.Logger.Error(
-				"http_callback_manager.send",
-				fmt.Sprintf("we got panic: %v", string(jsonData)),
-				map[string]interface{}{
-					"callback_id":        hcm._queueable.ID,
-					"callback_worker_id": hcm.workerId,
-				},
-			)
-		}
-	}()
+	hcm._finalized = false
+	// always start from a clean payload; the receiver is read from the item.
+	hcm._callbackPayload = nil
 
 	// get callback payload from queue item.
 	callbackAsJsonBytes, errJ := json.Marshal(item.Payload)
@@ -134,11 +150,12 @@ func (hcm *HttpCallbackManager) _send(item data.Queueable) {
 	}
 
 	// set callback payload
-	errU := json.Unmarshal(callbackAsJsonBytes, &hcm._callbackPayload)
+	var callbackPayload data.Callback
+	errU := json.Unmarshal(callbackAsJsonBytes, &callbackPayload)
 	if errU != nil {
 		hcm.Logger.Error(
 			"http_callback_manager.send",
-			fmt.Sprintf("cannot cast queueable to callback struct: %v", errJ.Error()),
+			fmt.Sprintf("cannot cast queueable to callback struct: %v", errU.Error()),
 			map[string]interface{}{
 				"callback_id":        hcm._queueable.ID,
 				"callback_worker_id": hcm.workerId,
@@ -147,6 +164,7 @@ func (hcm *HttpCallbackManager) _send(item data.Queueable) {
 		hcm._failed(errU)
 		return
 	}
+	hcm._callbackPayload = &callbackPayload
 
 	hcm.Logger.Debug(
 		"http_callback_manager.send",
@@ -169,7 +187,7 @@ func (hcm *HttpCallbackManager) _send(item data.Queueable) {
 				"callback_worker_id": hcm.workerId,
 			},
 		)
-		hcm._failed(errU)
+		hcm._failed(fmt.Errorf("cannot create http request: %w", err))
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -255,12 +273,22 @@ func (hcm *HttpCallbackManager) _send(item data.Queueable) {
 // _failed handle failed callback
 func (hcm *HttpCallbackManager) _failed(err error) {
 
+	if hcm._finalized {
+		return
+	}
+
+	if err == nil {
+		err = errors.New("unknown callback delivery error")
+	}
+
 	//get retry config for callback manager
 	retryCount := hcm.Database.TotalRetry(hcm._queueName, *hcm._queueable)
 	retryLimit := hcm.Config.GetInt("Components.CallbackManager.MakeAsFailedAfterRetry")
 
 	//make it fail when arrive to retry limit
 	if retryCount >= retryLimit {
+		hcm._finalized = true
+
 		hcm.Logger.Debug(
 			"http_callback_manager.failed",
 			"failed to send callback after too many retries",
@@ -271,6 +299,9 @@ func (hcm *HttpCallbackManager) _failed(err error) {
 				"callback_max_retry":   retryLimit,
 			},
 		)
+
+		// Mark the item as failed; Dequeue will never pick a failed item up
+		// again, so the user address receives at most one notification.
 		_ = hcm.Database.Failed(hcm._queueName, *hcm._queueable, err)
 		return
 	}
@@ -290,5 +321,10 @@ func (hcm *HttpCallbackManager) _failed(err error) {
 
 // _success handle successful callback
 func (hcm *HttpCallbackManager) _success() {
+	if hcm._finalized {
+		return
+	}
+	hcm._finalized = true
+
 	_ = hcm.Database.Finished(hcm._queueName, *hcm._queueable)
 }

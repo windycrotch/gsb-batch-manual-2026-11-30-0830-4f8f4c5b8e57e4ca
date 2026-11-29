@@ -59,6 +59,15 @@ type FfmpegTranscoderEngine struct {
 	_sourceInputVideoFile       *data.File
 	_finalProcessingLogFile     *data.File
 	_finalOutputVideoFiles      *[]data.File
+	// _finalized shows that the current task already reached a terminal state
+	// (success or failure) and must not be finalized twice.
+	_finalized bool
+	// _callbackCreated shows that a success or failure callback has already
+	// been queued for the current task.
+	_callbackCreated bool
+	// _processingLogFinalized shows that the processing log has already been
+	// moved to its final destination for the current task.
+	_processingLogFinalized bool
 }
 
 //go:embed handlers/*
@@ -120,10 +129,54 @@ func (fte *FfmpegTranscoderEngine) StarTranscoderEngine(ctx context.Context) {
 				},
 			)
 
-			// prepare task for processing
-			fte._prepareForProcessingTask()
+			// reset per-task state so a previous task cannot leak into the next one.
+			fte._resetTaskState()
+
+			// prepare task for processing. _prepareForProcessingTask recovers its
+			// own failures, but the extra recover here guarantees that an
+			// unexpected panic can never terminate the worker loop and leave
+			// subsequent tasks unprocessed.
+			fte._processTaskSafely()
 		}
 	}
+}
+
+// _processTaskSafely runs one task and makes sure the worker survives any panic.
+func (fte *FfmpegTranscoderEngine) _processTaskSafely() {
+	defer func() {
+		if r := recover(); r != nil {
+			jsonData, _ := json.Marshal(r)
+			fte.Logger.Error(
+				"ffmpeg_transcoder_engine.process_task_safely",
+				fmt.Sprintf("we got panic while processing task: %v", string(jsonData)),
+				map[string]interface{}{
+					"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+					"task_id":                    fte._queueable.ID,
+				},
+			)
+
+			// best effort: the task may already be finalized by the inner recover.
+			fte._failedTask(errors.New(string(jsonData)))
+		}
+	}()
+
+	fte._prepareForProcessingTask()
+}
+
+// _resetTaskState clears all per-task transient fields before a new task starts.
+func (fte *FfmpegTranscoderEngine) _resetTaskState() {
+	fte._inputVideoInformation = nil
+	fte._taskPayload = nil
+	fte._temporaryWorkingPath = ""
+	fte._temporaryInputVideoFile = nil
+	fte._temporaryProcessingLogFile = nil
+	fte._temporaryOutputVideoFiles = nil
+	fte._sourceInputVideoFile = nil
+	fte._finalProcessingLogFile = nil
+	fte._finalOutputVideoFiles = nil
+	fte._finalized = false
+	fte._callbackCreated = false
+	fte._processingLogFinalized = false
 }
 
 // _prepareForProcessingTask prepare ffmpeg to transcode video base on task settings.
@@ -133,15 +186,15 @@ func (fte *FfmpegTranscoderEngine) _prepareForProcessingTask() {
 	defer func() {
 		if r := recover(); r != nil {
 			jsonData, _ := json.Marshal(r)
-			fte._failedTask(errors.New(string(jsonData)))
 			fte.Logger.Error(
 				"ffmpeg_transcoder_engine.prepare_for_processing_task",
 				fmt.Sprintf("we got panic: %v", string(jsonData)),
 				map[string]interface{}{
 					"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-					"task_id":                    fte._queueable.ID,
+					"task_id":                    fte._taskID(),
 				},
 			)
+			fte._failedTask(errors.New(string(jsonData)))
 		}
 	}()
 
@@ -153,7 +206,7 @@ func (fte *FfmpegTranscoderEngine) _prepareForProcessingTask() {
 			fmt.Sprintf("cannot cast queueable to json string: %v", errJ.Error()),
 			map[string]interface{}{
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 			},
 		)
 		fte._failedTask(errJ)
@@ -165,10 +218,10 @@ func (fte *FfmpegTranscoderEngine) _prepareForProcessingTask() {
 	if errU != nil {
 		fte.Logger.Error(
 			"ffmpeg_transcoder_engine.prepare_for_processing_task",
-			fmt.Sprintf("cannot cast queueable to task struct: %v", errJ.Error()),
+			fmt.Sprintf("cannot cast queueable to task struct: %v", errU.Error()),
 			map[string]interface{}{
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 			},
 		)
 		fte._failedTask(errU)
@@ -185,7 +238,7 @@ func (fte *FfmpegTranscoderEngine) _prepareForProcessingTask() {
 			fmt.Sprintf("error when prepare a temporary working path: %v", err.Error()),
 			map[string]interface{}{
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 			},
 		)
 		fte._failedTask(err)
@@ -199,7 +252,7 @@ func (fte *FfmpegTranscoderEngine) _prepareForProcessingTask() {
 			fmt.Sprintf("error when prepare a temporary processing file: %v", err.Error()),
 			map[string]interface{}{
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 			},
 		)
 		fte._failedTask(err)
@@ -213,7 +266,7 @@ func (fte *FfmpegTranscoderEngine) _prepareForProcessingTask() {
 			fmt.Sprintf("error when prepare a temporary output video files: %v", err.Error()),
 			map[string]interface{}{
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 			},
 		)
 		fte._failedTask(err)
@@ -227,7 +280,7 @@ func (fte *FfmpegTranscoderEngine) _prepareForProcessingTask() {
 			fmt.Sprintf("error when prepare a temporary input video file: %v", err.Error()),
 			map[string]interface{}{
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 			},
 		)
 		fte._failedTask(errors.New("we cannot make a copy of input video file at to temporary transcoder file"))
@@ -241,7 +294,7 @@ func (fte *FfmpegTranscoderEngine) _prepareForProcessingTask() {
 			fmt.Sprintf("cannot read input video information: %v", err.Error()),
 			map[string]interface{}{
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 			},
 		)
 		fte._failedTask(err)
@@ -255,23 +308,33 @@ func (fte *FfmpegTranscoderEngine) _prepareForProcessingTask() {
 			fmt.Sprintf("fail to transcode video files: %v", err.Error()),
 			map[string]interface{}{
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 			},
 		)
 
-		log, readLogError := os.ReadFile(fte._temporaryProcessingLogFile.FullPath())
-		if readLogError == nil {
-			fte.Logger.Debug(
-				"ffmpeg_transcoder_engine.prepare_for_processing_task",
-				fmt.Sprintf("cannot transcode input video: %v", string(log)),
-				map[string]interface{}{
-					"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-					"task_id":                    fte._queueable.ID,
-				},
-			)
+		// read the processing log so the failure reason reported to the user
+		// includes the actual ffmpeg output instead of a log reading error.
+		var processingLog string
+		if fte._temporaryProcessingLogFile != nil {
+			if log, readLogError := os.ReadFile(fte._temporaryProcessingLogFile.FullPath()); readLogError == nil {
+				processingLog = string(log)
+			}
 		}
 
-		fte._failedTask(fmt.Errorf("%v \n %v", err, readLogError))
+		if len(processingLog) > 0 {
+			fte.Logger.Debug(
+				"ffmpeg_transcoder_engine.prepare_for_processing_task",
+				fmt.Sprintf("cannot transcode input video: %v", processingLog),
+				map[string]interface{}{
+					"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+					"task_id":                    fte._taskID(),
+				},
+			)
+			fte._failedTask(fmt.Errorf("%v \n %v", err, processingLog))
+			return
+		}
+
+		fte._failedTask(err)
 		return
 	}
 
@@ -279,12 +342,26 @@ func (fte *FfmpegTranscoderEngine) _prepareForProcessingTask() {
 	fte._successTask()
 }
 
+// _taskID returns the task identifier for logging, tolerating a partially
+// initialized task payload.
+func (fte *FfmpegTranscoderEngine) _taskID() interface{} {
+	if fte._taskPayload != nil && fte._taskPayload.ID != "" {
+		return fte._taskPayload.ID
+	}
+	if fte._queueable != nil {
+		return fte._queueable.ID
+	}
+	return ""
+}
+
 // _prepareTemporaryWorkingPath prepare a temporary working path.
 func (fte *FfmpegTranscoderEngine) _prepareTemporaryWorkingPath() error {
 
 	fte._temporaryWorkingPath = fte.Config.GetString("Filesystem.LocalStorage.Folders.TemporaryWorkingPath")
 
-	if err := os.MkdirAll(filepath.Dir(fte._temporaryWorkingPath), os.ModePerm); err != nil {
+	// make sure the temporary working directory itself exists, not only its
+	// parent. Otherwise creating files inside it would fail.
+	if err := os.MkdirAll(fte._temporaryWorkingPath, os.ModePerm); err != nil {
 		return err
 	}
 
@@ -292,7 +369,7 @@ func (fte *FfmpegTranscoderEngine) _prepareTemporaryWorkingPath() error {
 		"ffmpeg_transcoder_engine.prepare_temporary_working_path",
 		"temporary working path is ready",
 		map[string]interface{}{
-			"task_id":                    fte._queueable.ID,
+			"task_id":                    fte._taskID(),
 			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 			"temporary_working_path":     fte._temporaryWorkingPath,
 		},
@@ -312,9 +389,15 @@ func (fte *FfmpegTranscoderEngine) _prepareTemporaryProcessingLogFile() error {
 		FilePath: filepath.Join(fte._temporaryWorkingPath),
 	}
 
-	_, err := os.Create(fte._temporaryProcessingLogFile.FullPath())
+	// create the log file and close it immediately; ffmpeg/custom handlers
+	// reopen it by path. Keeping the handle open would leak descriptors and,
+	// on some platforms, block later moves/removals of the file.
+	logFile, err := os.Create(fte._temporaryProcessingLogFile.FullPath())
 	if err != nil {
 		return err
+	}
+	if closeErr := logFile.Close(); closeErr != nil {
+		return closeErr
 	}
 
 	fte.Logger.Debug(
@@ -336,15 +419,23 @@ func (fte *FfmpegTranscoderEngine) _prepareTemporaryOutputVideoFiles() error {
 	var outputVideoFiles []data.File
 	var args []map[string]interface{}
 	for _, item := range fte._taskPayload.VideoTranscoder.Output.Args {
+		quality, ok := item["quality"].(string)
+		if !ok {
+			return fmt.Errorf(
+				"invalid output argument quality: %v",
+				item["quality"],
+			)
+		}
+
 		file := data.File{
 			FileMeta: map[string]interface{}{
 				"task_id": fte._queueable.ID,
-				"quality": item["quality"],
+				"quality": quality,
 			},
 			FileName: fmt.Sprintf(
 				"%v_%v%v",
 				fte._queueable.ID,
-				item["quality"].(string),
+				quality,
 				fte._taskPayload.VideoTranscoder.Output.Container,
 			),
 			FilePath: filepath.Join(fte._temporaryWorkingPath),
@@ -438,6 +529,10 @@ func (fte *FfmpegTranscoderEngine) _prepareInputVideoFile() error {
 				"filesystem":                 fte._taskPayload.VideoTranscoder.InputVideo.FileSystem.String(),
 			},
 		)
+		return fmt.Errorf(
+			"unknown filesystem type: %v",
+			fte._taskPayload.VideoTranscoder.InputVideo.FileSystem.String(),
+		)
 	}
 
 	fte.Logger.Debug(
@@ -451,6 +546,13 @@ func (fte *FfmpegTranscoderEngine) _prepareInputVideoFile() error {
 			"filesystem":                 fte._taskPayload.VideoTranscoder.InputVideo.FileSystem.String(),
 		},
 	)
+
+	if fs == nil {
+		return fmt.Errorf(
+			"no filesystem selected for input video file: %v",
+			fte._taskPayload.VideoTranscoder.InputVideo.FileSystem.String(),
+		)
+	}
 
 	if err := fs.GetFile(
 		*fte._sourceInputVideoFile,
@@ -580,12 +682,15 @@ func (fte *FfmpegTranscoderEngine) _transcodingInputVideoFile() (err error) {
 	// execute ffmpeg handler and start ffmpeg processing events listener server
 	cmd := exec.Command(fte.Config.GetString("Components.VideoTranscoding.Shell"), "-c", ffmpegHandlerCmd)
 	monitor := NewFfmpegProgressingMonitor(*fte)
+
+	// always stop the monitor so its listener is released even when ffmpeg
+	// fails or panics; a leaked listener would break every following task.
+	defer monitor.StopMonitoringFfmpegProgress()
+
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		monitor.StopMonitoringFfmpegProgress()
 		return errors.New(string(out))
 	}
-	monitor.StopMonitoringFfmpegProgress()
 
 	fte.Logger.Success(
 		"ffmpeg_transcoder_engine.transcoding_input_video_file",
@@ -679,6 +784,10 @@ func (fte *FfmpegTranscoderEngine) _moveTranscoderOutputVideos() error {
 
 	var finalOutputVideoFiles []data.File
 
+	if fte._temporaryOutputVideoFiles == nil {
+		return errors.New("temporary output video files were not prepared")
+	}
+
 	for _, temporaryVideoOutputFile := range *fte._temporaryOutputVideoFiles {
 
 		finalOutputVideoFile := data.File{
@@ -726,6 +835,52 @@ func (fte *FfmpegTranscoderEngine) _moveTranscoderOutputVideos() error {
 // [IMPORTANT] If there is new file system add this method should be modified
 // or this func should re-write to take new file system without change source code.
 func (fte *FfmpegTranscoderEngine) _moveTranscoderProcessingLog() error {
+	// moving the same log twice would fail on the second attempt; make the
+	// finalization idempotent so a task reaching a final state more than once
+	// cannot corrupt the log lifecycle.
+	if fte._processingLogFinalized && fte._finalProcessingLogFile != nil {
+		return nil
+	}
+
+	// Resolve the final log location even when preparation failed before the
+	// temporary log file was created, so a failure callback can still tell the
+	// user where the processing log lives.
+	var transcoderProcessingLogsPath string
+
+	if fte.Config.GetString("Filesystem.Type") == data.LocalFileSystemType.String() {
+		transcoderProcessingLogsPath = fte.Config.GetString("Filesystem.LocalStorage.Folders.TranscoderProcessingLogs")
+
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(transcoderProcessingLogsPath, "rasbora.tmp")), os.ModePerm); err != nil {
+			return err
+		}
+	}
+
+	if fte.Config.GetString("Filesystem.Type") == data.ObjectFileSystemType.String() {
+		transcoderProcessingLogsPath = fte.Config.GetString("Filesystem.ObjectStorage.Buckets.TranscoderProcessingLogs")
+	}
+
+	logFileName := ""
+	if fte._temporaryProcessingLogFile != nil {
+		logFileName = fte._temporaryProcessingLogFile.FileName
+	} else if fte._queueable != nil {
+		logFileName = fmt.Sprintf("%v%v", fte._queueable.ID, ".log")
+	}
+
+	// When the temporary log file was never created there is nothing to move,
+	// but the location is still reported through the failure callback.
+	if fte._temporaryProcessingLogFile == nil {
+		if fte._taskPayload != nil {
+			fte._finalProcessingLogFile = &data.File{
+				FileMeta: map[string]interface{}{
+					"task_id": fte._taskPayload.ID,
+				},
+				FileName: logFileName,
+				FilePath: transcoderProcessingLogsPath,
+			}
+		}
+		return errors.New("temporary processing log file was not created")
+	}
+
 	fte.Logger.Info(
 		"ffmpeg_transcoder_engine.move_transcoder_processing_log",
 		"move video transcoder processing logs main file system",
@@ -735,15 +890,7 @@ func (fte *FfmpegTranscoderEngine) _moveTranscoderProcessingLog() error {
 		},
 	)
 
-	var transcoderProcessingLogsPath string
-
 	if fte.Config.GetString("Filesystem.Type") == data.LocalFileSystemType.String() {
-		transcoderProcessingLogsPath = fte.Config.GetString("Filesystem.LocalStorage.Folders.TranscoderProcessingLogs")
-
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(transcoderProcessingLogsPath, "rasbora.tmp")), os.ModePerm); err != nil {
-			return err
-		}
-
 		fte.Logger.Debug(
 			"ffmpeg_transcoder_engine.move_transcoder_processing_log",
 			"select file system for processing log",
@@ -757,7 +904,6 @@ func (fte *FfmpegTranscoderEngine) _moveTranscoderProcessingLog() error {
 	}
 
 	if fte.Config.GetString("Filesystem.Type") == data.ObjectFileSystemType.String() {
-		transcoderProcessingLogsPath = fte.Config.GetString("Filesystem.ObjectStorage.Buckets.TranscoderProcessingLogs")
 		fte.Logger.Debug(
 			"ffmpeg_transcoder_engine.move_transcoder_processing_log",
 			"select file system for processing log",
@@ -789,81 +935,129 @@ func (fte *FfmpegTranscoderEngine) _moveTranscoderProcessingLog() error {
 		},
 	)
 
-	return fte.FileSystem.PutFile(
+	if fte.FileSystem == nil {
+		return errors.New("filesystem is not initialized")
+	}
+
+	if err := fte.FileSystem.PutFile(
 		*fte._temporaryProcessingLogFile,
 		*fte._finalProcessingLogFile,
-	)
+	); err != nil {
+		return err
+	}
+
+	fte._processingLogFinalized = true
+
+	return nil
 }
 
-// _cleanAndPrepareForNextTask clean up after finish transcoding
+// _cleanAndPrepareForNextTask clean up after finish transcoding.
+// It must tolerate a task that failed before all temporary objects were
+// created, therefore every temporary object is checked before it is used.
 func (fte *FfmpegTranscoderEngine) _cleanAndPrepareForNextTask() {
 
 	// remove temporary input video file
-	_ = os.RemoveAll(fte._temporaryInputVideoFile.FullPath())
+	if fte._temporaryInputVideoFile != nil {
+		_ = os.RemoveAll(fte._temporaryInputVideoFile.FullPath())
 
-	fte.Logger.Debug(
-		"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
-		"remove temporary input video file",
-		map[string]interface{}{
-			"task_id":                    fte._queueable.ID,
-			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
-			"temporary_input_video_file": fte._temporaryInputVideoFile.FullPath(),
-		},
-	)
-
-	// remove temporary video transcoder processing log file
-	_ = os.RemoveAll(fte._temporaryProcessingLogFile.FullPath())
-
-	fte.Logger.Debug(
-		"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
-		"remove temporary input video file",
-		map[string]interface{}{
-			"task_id":                       fte._queueable.ID,
-			"video_transcoder_worker_id":    fte._videoTranscoderWorkerID,
-			"temporary_processing_log_file": fte._temporaryProcessingLogFile.FullPath(),
-		},
-	)
-
-	// remove temporary video output files
-	for _, temporaryOutputVideoFile := range *fte._temporaryOutputVideoFiles {
-		_ = os.RemoveAll(temporaryOutputVideoFile.FullPath())
+		fte.Logger.Debug(
+			"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
+			"remove temporary input video file",
+			map[string]interface{}{
+				"task_id":                    fte._taskID(),
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+				"temporary_input_video_file": fte._temporaryInputVideoFile.FullPath(),
+			},
+		)
 	}
 
-	fte.Logger.Debug(
-		"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
-		"remove temporary video output files",
-		map[string]interface{}{
-			"task_id":                      fte._queueable.ID,
-			"video_transcoder_worker_id":   fte._videoTranscoderWorkerID,
-			"temporary_video_output_files": fte._temporaryOutputVideoFiles,
-		},
-	)
+	// remove temporary video transcoder processing log file
+	if fte._temporaryProcessingLogFile != nil {
+		_ = os.RemoveAll(fte._temporaryProcessingLogFile.FullPath())
 
-	// remove temporary transcoding working space
-	_ = os.RemoveAll(fte._temporaryWorkingPath)
+		fte.Logger.Debug(
+			"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
+			"remove temporary processing log file",
+			map[string]interface{}{
+				"task_id":                       fte._taskID(),
+				"video_transcoder_worker_id":    fte._videoTranscoderWorkerID,
+				"temporary_processing_log_file": fte._temporaryProcessingLogFile.FullPath(),
+			},
+		)
+	}
 
-	fte.Logger.Debug(
-		"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
-		"remove temporary transcoding working space",
-		map[string]interface{}{
-			"task_id":                      fte._queueable.ID,
-			"video_transcoder_worker_id":   fte._videoTranscoderWorkerID,
-			"temporary_video_output_files": fte._temporaryWorkingPath,
-		},
-	)
+	// remove temporary video output files
+	if fte._temporaryOutputVideoFiles != nil {
+		for _, temporaryOutputVideoFile := range *fte._temporaryOutputVideoFiles {
+			_ = os.RemoveAll(temporaryOutputVideoFile.FullPath())
+		}
+
+		fte.Logger.Debug(
+			"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
+			"remove temporary video output files",
+			map[string]interface{}{
+				"task_id":                      fte._taskID(),
+				"video_transcoder_worker_id":   fte._videoTranscoderWorkerID,
+				"temporary_video_output_files": fte._temporaryOutputVideoFiles,
+			},
+		)
+	}
+
+	// remove the temporary transcoding working space this attempt created. The
+	// directory may be shared by several workers, so only remove it when it is
+	// empty rather than deleting artifacts owned by another task.
+	if len(fte._temporaryWorkingPath) > 0 {
+		_ = os.Remove(fte._temporaryWorkingPath)
+
+		fte.Logger.Debug(
+			"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
+			"remove temporary transcoding working space if empty",
+			map[string]interface{}{
+				"task_id":                    fte._taskID(),
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+				"temporary_working_path":     fte._temporaryWorkingPath,
+			},
+		)
+	}
 
 	fte.Logger.Info(
 		"ffmpeg_transcoder_engine.clean_and_prepare_next_task",
 		"clean up working space is done",
 		map[string]interface{}{
-			"task_id":                    fte._queueable.ID,
+			"task_id":                    fte._taskID(),
 			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 		},
 	)
 }
 
-// _createNewCallback create new callback
+// _createNewCallback create new callback.
+// It is guarded so a single task can produce at most one callback for the
+// user callback address, no matter how many times finalization is attempted.
 func (fte *FfmpegTranscoderEngine) _createNewCallback(err error) {
+
+	if fte._callbackCreated {
+		fte.Logger.Debug(
+			"ffmpeg_transcoder_engine.create_new_callback",
+			"callback has already been created for this task, skipping",
+			map[string]interface{}{
+				"task_id":                    fte._taskID(),
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+			},
+		)
+		return
+	}
+
+	if fte._taskPayload == nil {
+		fte.Logger.Error(
+			"ffmpeg_transcoder_engine.create_new_callback",
+			"cannot create callback because task payload is not available",
+			map[string]interface{}{
+				"task_id":                    fte._taskID(),
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+			},
+		)
+		return
+	}
 
 	var queueable = new(data.Queueable)
 	var callback = new(data.Callback)
@@ -876,11 +1070,19 @@ func (fte *FfmpegTranscoderEngine) _createNewCallback(err error) {
 	if err == nil {
 		callback.Error = false
 		callback.Message = "video transcended without any problems"
-		callback.VideoOutputFiles = *fte._finalOutputVideoFiles
-		callback.ProcessingLogFile = *fte._finalProcessingLogFile
+		if fte._finalOutputVideoFiles != nil {
+			callback.VideoOutputFiles = *fte._finalOutputVideoFiles
+		}
+		if fte._finalProcessingLogFile != nil {
+			callback.ProcessingLogFile = *fte._finalProcessingLogFile
+		}
 	} else {
 		callback.Error = true
 		callback.Message = err.Error()
+		// a failed task must still report where its processing log lives.
+		if fte._finalProcessingLogFile != nil {
+			callback.ProcessingLogFile = *fte._finalProcessingLogFile
+		}
 	}
 
 	callback.TaskTimeline.Add = fte._taskPayload.CreatedAt
@@ -889,16 +1091,29 @@ func (fte *FfmpegTranscoderEngine) _createNewCallback(err error) {
 	callback.TaskTimeline.Started = fte._taskPayload.StartedAt
 
 	queueable.ID = fte._queueable.ID
-	queueable.Payload = fte._queueable.Priority
+	queueable.Priority = fte._queueable.Priority
 	queueable.Payload = callback
 
-	_ = fte.Database.Enqueue(fte._callbackManagerQueue, *queueable)
+	// mark as created before enqueueing so a panic inside the database layer
+	// cannot lead to a duplicate callback later in the same task lifecycle.
+	fte._callbackCreated = true
+
+	if err := fte.Database.Enqueue(fte._callbackManagerQueue, *queueable); err != nil {
+		fte.Logger.Error(
+			"ffmpeg_transcoder_engine.create_new_callback",
+			fmt.Sprintf("cannot enqueue callback: %v", err.Error()),
+			map[string]interface{}{
+				"task_id":                    fte._taskID(),
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+			},
+		)
+	}
 
 	fte.Logger.Info(
 		"ffmpeg_transcoder_engine.create_new_callback",
 		"create new callback and send it to waiting queue",
 		map[string]interface{}{
-			"task_id":                    fte._queueable.ID,
+			"task_id":                    fte._taskID(),
 			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 		},
 	)
@@ -907,24 +1122,49 @@ func (fte *FfmpegTranscoderEngine) _createNewCallback(err error) {
 		"ffmpeg_transcoder_engine.create_new_callback",
 		"callback data",
 		map[string]interface{}{
-			"task_id":                    fte._queueable.ID,
+			"task_id":                    fte._taskID(),
 			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 			"callback":                   callback,
 		},
 	)
-
 }
 
-// _failedTask inform queue about failed task
+// _failedTask inform queue about failed task.
+// Every path through this method clears the temporary files produced by the
+// current attempt, both before a retry and after retries are exhausted.
 func (fte *FfmpegTranscoderEngine) _failedTask(err error) {
 
+	// a task may reach this method twice (e.g. a panic inside a deferred
+	// recover); only the first call is allowed to finalize the task.
+	if fte._finalized {
+		fte.Logger.Debug(
+			"ffmpeg_transcoder_engine.failed_task",
+			"task has already been finalized, skipping duplicate failure handling",
+			map[string]interface{}{
+				"task_id":                    fte._taskID(),
+				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
+			},
+		)
+		return
+	}
+	fte._finalized = true
+
+	// the task is terminal at this point; guarantee temporary files are
+	// released on every exit path, including a panic in a later step. The
+	// deferred cleanup runs after the processing log has been moved below.
+	defer fte._cleanAndPrepareForNextTask()
+
+	if err == nil {
+		err = errors.New("unknown transcoding error")
+	}
+
 	// move video transcoder processing logs to main filesystem.
-	if err := fte._moveTranscoderProcessingLog(); err != nil {
+	if moveErr := fte._moveTranscoderProcessingLog(); moveErr != nil {
 		fte.Logger.Error(
 			"ffmpeg_transcoder_engine.failed_task",
-			fmt.Sprintf("error when move video transcoder processing logs to main filesystem: %v", err),
+			fmt.Sprintf("error when move video transcoder processing logs to main filesystem: %v", moveErr),
 			map[string]interface{}{
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 			},
 		)
@@ -934,7 +1174,7 @@ func (fte *FfmpegTranscoderEngine) _failedTask(err error) {
 		"ffmpeg_transcoder_engine.failed_task",
 		"informing queue about failed task",
 		map[string]interface{}{
-			"task_id":                    fte._queueable.ID,
+			"task_id":                    fte._taskID(),
 			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 		},
 	)
@@ -946,9 +1186,10 @@ func (fte *FfmpegTranscoderEngine) _failedTask(err error) {
 
 	jsonError, _ := json.Marshal(customError)
 
-	fte._taskPayload.FailedAt = time.Now().UnixMilli()
-
-	fte._queueable.Payload = fte._taskPayload
+	if fte._taskPayload != nil {
+		fte._taskPayload.FailedAt = time.Now().UnixMilli()
+		fte._queueable.Payload = fte._taskPayload
+	}
 
 	//get retry config for video video transcoder
 	retryCount := fte.Database.TotalRetry(fte._videoTranscoderQueue, *fte._queueable)
@@ -960,15 +1201,19 @@ func (fte *FfmpegTranscoderEngine) _failedTask(err error) {
 			"ffmpeg_transcoder_engine.failed_task",
 			"failed to transcode task after too many retries",
 			map[string]interface{}{
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 				"transcoder_retry_count":     retryCount,
 				"transcoder_max_retry":       retryLimit,
 			},
 		)
-		fte._createNewCallback(err)
+
+		// the terminal failure callback is generated exactly once, and must
+		// survive a panic while marking the task failed in the queue.
+		callbackErr := err
+		defer func() { fte._createNewCallback(callbackErr) }()
+
 		_ = fte.Database.Failed(fte._videoTranscoderQueue, *fte._queueable, errors.New(string(jsonError)))
-		fte._cleanAndPrepareForNextTask()
 		return
 	}
 
@@ -976,7 +1221,7 @@ func (fte *FfmpegTranscoderEngine) _failedTask(err error) {
 		"ffmpeg_transcoder_engine.failed_task",
 		"sending back task to waiting queue again to retry transcoding one more time",
 		map[string]interface{}{
-			"task_id":                    fte._queueable.ID,
+			"task_id":                    fte._taskID(),
 			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 			"transcoder_retry_count":     retryCount,
 			"transcoder_max_retry":       retryLimit,
@@ -984,11 +1229,14 @@ func (fte *FfmpegTranscoderEngine) _failedTask(err error) {
 	)
 
 	_ = fte.Database.Enqueue(fte._videoTranscoderQueue, *fte._queueable)
-	fte._cleanAndPrepareForNextTask()
 }
 
 // _successTask inform queue about success task
 func (fte *FfmpegTranscoderEngine) _successTask() {
+
+	if fte._finalized {
+		return
+	}
 
 	// move video transcoder processing logs to main filesystem.
 	if err := fte._moveTranscoderProcessingLog(); err != nil {
@@ -996,7 +1244,7 @@ func (fte *FfmpegTranscoderEngine) _successTask() {
 			"ffmpeg_transcoder_engine.success_task",
 			fmt.Sprintf("error when move video transcoder processing logs to main filesystem: %v", err),
 			map[string]interface{}{
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 			},
 		)
@@ -1007,7 +1255,7 @@ func (fte *FfmpegTranscoderEngine) _successTask() {
 		fte.Logger.Error("ffmpeg_transcoder_engine.success_task",
 			fmt.Sprintf("error when move output files to main filesystem: %v", err.Error()),
 			map[string]interface{}{
-				"task_id":                    fte._queueable.ID,
+				"task_id":                    fte._taskID(),
 				"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 			},
 		)
@@ -1015,11 +1263,13 @@ func (fte *FfmpegTranscoderEngine) _successTask() {
 		return
 	}
 
+	fte._finalized = true
+
 	fte.Logger.Info(
 		"ffmpeg_transcoder_engine.success_task",
 		"inform queue about success task",
 		map[string]interface{}{
-			"task_id":                    fte._queueable.ID,
+			"task_id":                    fte._taskID(),
 			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 		},
 	)
@@ -1034,12 +1284,13 @@ func (fte *FfmpegTranscoderEngine) _successTask() {
 		"ffmpeg_transcoder_engine.success_task",
 		"task finished processing without any problems",
 		map[string]interface{}{
-			"task_id":                    fte._queueable.ID,
+			"task_id":                    fte._taskID(),
 			"video_transcoder_worker_id": fte._videoTranscoderWorkerID,
 		},
 	)
 
-	fte._createNewCallback(nil)
+	// a panic while queueing the callback must not leave temporary files behind
+	defer fte._cleanAndPrepareForNextTask()
 
-	fte._cleanAndPrepareForNextTask()
+	fte._createNewCallback(nil)
 }

@@ -19,6 +19,16 @@ package data
 
 import "encoding/json"
 
+// QueueStatus holds the terminal / transient states an item can be in.
+type QueueStatus string
+
+const (
+	QueueStatusWaiting  QueueStatus = "waiting"
+	QueueStatusWorking  QueueStatus = "working"
+	QueueStatusFailed   QueueStatus = "failed"
+	QueueStatusFinished QueueStatus = "finished"
+)
+
 // Queueable holds instances
 type Queueable struct {
 	// Unique identifier for the queue.
