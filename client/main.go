@@ -2,14 +2,16 @@ package main
 
 import (
 	"context"
-	"io"
+	"errors"
 	"log"
+	"os/signal"
+	"syscall"
 
-	"github.com/hajimehoshi/go-mp3"
-	"github.com/hajimehoshi/oto"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/lukasmalkmus/stream/bytestream"
+	"github.com/lukasmalkmus/stream/client/playback"
 )
 
 const (
@@ -18,33 +20,37 @@ const (
 )
 
 func main() {
-	conn, err := grpc.Dial(remoteAddr, grpc.WithInsecure())
+	// Cancel on Ctrl-C / termination so a pending network Read unblocks
+	// immediately instead of blocking until the server closes the stream.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	conn, err := grpc.NewClient(remoteAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		log.Printf("Dial(%q): %v", remoteAddr, err)
 		return
 	}
+	defer conn.Close()
 
 	client := bytestream.NewClient(conn)
-	reader, err := client.NewReader(context.Background(), resourceName)
+	reader, err := client.NewReader(ctx, resourceName)
 	if err != nil {
 		log.Printf("NewReader(%q): %v", resourceName, err)
 		return
 	}
 
-	dec, err := mp3.NewDecoder(reader)
+	session, err := playback.NewMP3Session(reader)
 	if err != nil {
-		log.Printf("NewDecoder(): %v", err)
+		log.Printf("NewMP3Session(): %v", err)
 		return
 	}
 
-	p, err := oto.NewPlayer(dec.SampleRate(), 2, 2, bytestream.MaxBufSize)
-	if err != nil {
-		log.Printf("NewPlayer(): %v", err)
-		return
-	}
-	defer p.Close()
-
-	if _, err := io.Copy(p, dec); err != nil {
-		log.Printf("Copy(): %v", err)
+	switch err := session.Run(ctx); {
+	case err == nil:
+		log.Printf("playback finished cleanly resource=%q", resourceName)
+	case errors.Is(err, context.Canceled):
+		log.Printf("playback canceled resource=%q (reader and player closed)", resourceName)
+	default:
+		log.Printf("playback ended with error resource=%q: %v", resourceName, err)
 	}
 }
