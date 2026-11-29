@@ -1,0 +1,279 @@
+[
+  {
+    "name": "ping",
+    "type": 1,
+    "description": "Checks if the bot is responsive"
+  },
+  {
+    "name": "help",
+    "type": 1,
+    "description": "Shows the help menu"
+  },
+  {
+    "name": "queue",
+    "type": 1,
+    "description": "Adds a song to the queue",
+    "options": [
+      {
+        "name": "query",
+        "type": 3,
+        "description": "Search query or Youtube URL",
+        "required": true
+      }
+    ]
+  },
+  {
+    "name": "play",
+    "type": 1,
+    "description": "Plays a song from the queue",
+    "options": [
+      {
+        "name": "query",
+        "type": 3,
+        "description": "Search query or Youtube URL",
+        "required": true
+      }
+    ]
+  },
+  {
+    "name": "view",
+    "type": 1,
+    "description": "View the current queue"
+  },
+  {
+    "name": "skip",
+    "type": 1,
+    "description": "Skips the current song"
+  },
+  {
+    "name": "reset",
+    "type": 1,
+    "description": "resets the player state, use this if the bot is stuck"
+  },
+  {
+    "name": "remove",
+    "type": 1,
+    "description": "Removes a song from the queue",
+    "options": [
+      {
+        "name": "song_number",
+        "type": 3,
+        "description": "The number of the song to remove from the queue",
+        "required": false
+      }
+    ]
+  },
+  {
+    "name": "topsongs",
+    "type": 1,
+    "description": "Queues the top 5 songs for an artist",
+    "options": [
+      {
+        "name": "artist",
+        "type": 3,
+        "description": "The artist to get the top songs for",
+        "required": true
+      }
+    ]
+  },
+  {
+    "name": "volume",
+    "type": 1,
+    "description": "Sets the volume of the player",
+    "options": [
+      {
+        "name": "volume",
+        "type": 3,
+        "description": "The volume to set the player to, range is 0-150",
+        "required": true
+      }
+    ]
+  },
+  {
+    "name": "pause",
+    "type": 1,
+    "description": "Pauses the current song"
+  },
+  {
+    "name": "stop",
+    "type": 1,
+    "description": "Pauses the current song"
+  },
+  {
+    "name": "resume",
+    "type": 1,
+    "description": "Resumes the current song"
+  },
+  {
+    "name": "purge",
+    "type": 1,
+    "description": "Purges the queue"
+  },
+  {
+    "name": "clear",
+    "type": 1,
+    "description": "Clears the queue but keeps the current song playing"
+  },
+  {
+    "name": "shuffle",
+    "type": 1,
+    "description": "Shuffles the current queue"
+  },
+  {
+    "name": "radio",
+    "type": 1,
+    "description": "Toggle radio mode - automatically queues similar songs. Add a vibe to guide the picks.",
+    "options": [
+      {
+        "name": "vibe",
+        "description": "A mood, artist, or genre to guide radio picks (e.g. 'chill indie', '90s hip hop')",
+        "type": 3,
+        "required": false
+      },
+      {
+        "name": "genre",
+        "description": "Lock radio to a genre station (e.g. 'rock', 'electronic', 'jazz')",
+        "type": 3,
+        "required": false
+      },
+      {
+        "name": "artist",
+        "description": "Seed radio from a specific artist (e.g. 'Daft Punk', 'Radiohead')",
+        "type": 3,
+        "required": false
+      }
+    ]
+  },
+  {
+    "name": "request",
+    "type": 1,
+    "description": "Ask the DJ to rework the queue with a suggestion",
+    "options": [
+      {
+        "name": "suggestion",
+        "description": "What you want to hear (e.g. 'something chill', 'more punk', 'Radiohead deep cuts')",
+        "type": 3,
+        "required": true
+      }
+    ]
+  },
+  {
+    "name": "loop",
+    "type": 1,
+    "description": "Toggle loop mode - repeats the current song"
+  },
+  {
+    "name": "history",
+    "type": 1,
+    "description": "Shows recently played songs in this server",
+    "options": [
+      {
+        "name": "limit",
+        "type": 4,
+        "description": "Number of songs to show (default 10, max 25)",
+        "required": false,
+        "min_value": 1,
+        "max_value": 25
+      }
+    ]
+  },
+  {
+    "name": "leaderboard",
+    "type": 1,
+    "description": "Shows the most played songs in this server",
+    "options": [
+      {
+        "name": "limit",
+        "type": 4,
+        "description": "Number of songs to show (default 10, max 25)",
+        "required": false,
+        "min_value": 1,
+        "max_value": 25
+      }
+    ]
+  },
+  {
+    "name": "lyrics",
+    "type": 1,
+    "description": "Shows lyrics for the currently playing song"
+  },
+  {
+    "name": "recommend",
+    "type": 1,
+    "description": "Let the AI DJ pick a song based on your listening history"
+  },
+  {
+    "name": "favorite",
+    "type": 1,
+    "description": "Save the currently playing song to your favorites"
+  },
+  {
+    "name": "favorites",
+    "type": 1,
+    "description": "View your saved favorite songs for this server"
+  },
+  {
+    "name": "unfavorite",
+    "type": 1,
+    "description": "Remove a song from your favorites",
+    "options": [
+      {
+        "name": "song_number",
+        "type": 4,
+        "description": "The number of the song to remove (from /favorites list)",
+        "required": true,
+        "min_value": 1,
+        "max_value": 25
+      }
+    ]
+  },
+  {
+    "name": "announce",
+    "type": 1,
+    "description": "Toggle DJ voice announcements between songs",
+    "options": [
+      {
+        "name": "voice",
+        "description": "Set the DJ voice (e.g. Kore, Puck, Charon)",
+        "type": 3,
+        "required": false
+      }
+    ]
+  },
+  {
+    "name": "voice-demo",
+    "type": 1,
+    "description": "Preview the DJ voice with a short quip",
+    "options": [
+      {
+        "name": "voice",
+        "description": "Voice to preview (uses current voice if omitted)",
+        "type": 3,
+        "required": false
+      }
+    ]
+  },
+  {
+    "name": "voices",
+    "type": 1,
+    "description": "List available TTS voices for DJ announcements"
+  },
+  {
+    "name": "charts",
+    "type": 1,
+    "description": "Show what's trending right now",
+    "options": [
+      {
+        "name": "play",
+        "description": "Queue the top tracks instead of just displaying them (true/false)",
+        "type": 3,
+        "required": false
+      }
+    ]
+  },
+  {
+    "name": "neverplay",
+    "type": 1,
+    "description": "Block the current song from ever playing again and skip it"
+  }
+]
