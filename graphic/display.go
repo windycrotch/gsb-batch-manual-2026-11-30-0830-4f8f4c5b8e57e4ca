@@ -160,8 +160,17 @@ func (d *Display) Start(ctx context.Context) context.Context {
 
 // Stop display not work.
 func (d *Display) Stop() error {
+	// Cancel the input context first so the poll loop is guaranteed to exit
+	// even if termbox was never fully initialized (in which case Interrupt
+	// would block forever waiting for a PollEvent that never happens).
+	if d.cancel != nil {
+		d.cancel()
+	}
+
 	if atomic.CompareAndSwapUint32(&d.running, 1, 0) {
-		termbox.Interrupt()
+		// Only interrupt a live poll loop. Interrupt blocks until PollEvent
+		// returns, so calling it when the loop is not running would hang.
+		go termbox.Interrupt()
 	}
 
 	return nil
@@ -169,11 +178,33 @@ func (d *Display) Stop() error {
 
 // Draw takes data and draws.
 func (d *Display) Write(buffers [][]float64, channels int) error {
+	if len(buffers) == 0 {
+		return nil
+	}
+
+	// Never index a channel we were not given, and never index past the
+	// shortest channel buffer.
+	if channels > len(buffers) {
+		channels = len(buffers)
+	}
+
+	minLen := len(buffers[0])
+	for _, buf := range buffers {
+		if len(buf) < minLen {
+			minLen = len(buf)
+		}
+	}
+	if minLen <= 0 || channels <= 0 {
+		return nil
+	}
 
 	peak := 0.0
-	bins := d.binsInternal(channels, bufferLength(buffers))
+	bins := d.binsInternal(channels, minLen)
 
 	for i := 0; i < channels; i++ {
+		if bins > len(buffers[i]) {
+			continue
+		}
 		for _, val := range buffers[i][:bins] {
 			if val > peak {
 				peak = val
@@ -183,22 +214,24 @@ func (d *Display) Write(buffers [][]float64, channels int) error {
 
 	scale := 1.0
 
-	if peak >= PeakThreshold {
-		d.trackZero = 0
+	if d.window != nil {
+		if peak >= PeakThreshold {
+			d.trackZero = 0
 
-		// do some scaling if we are above the PeakThreshold
-		d.window.Update(peak)
+			// do some scaling if we are above the PeakThreshold
+			d.window.Update(peak)
 
-	} else {
-		if d.trackZero++; d.trackZero == 5 {
-			d.window.Recalculate()
+		} else {
+			if d.trackZero++; d.trackZero == 5 {
+				d.window.Recalculate()
+			}
 		}
-	}
 
-	vMean, vSD := d.window.Stats()
+		vMean, vSD := d.window.Stats()
 
-	if t := vMean + (2.0 * vSD); t > 1.0 {
-		scale = t
+		if t := vMean + (2.0 * vSD); t > 1.0 {
+			scale = t
+		}
 	}
 
 	switch d.drawType {
@@ -314,14 +347,28 @@ func (d *Display) Bins(chCount int) int {
 	}
 }
 
+// buffersLen returns the number of bins every channel buffer can safely supply.
 func bufferLength(buffers [][]float64) int {
-	return len(buffers[0])
+	if len(buffers) == 0 {
+		return 0
+	}
+
+	min := len(buffers[0])
+	for _, buf := range buffers[1:] {
+		if len(buf) < min {
+			min = len(buf)
+		}
+	}
+	return min
 }
 
 func (d *Display) binsInternal(chCount, bufLen int) int {
 	bins := d.Bins(chCount)
 	if bins >= bufLen {
-		bins = bufLen - 1
+		bins = bufLen
+	}
+	if bins < 0 {
+		bins = 0
 	}
 	return bins
 }
@@ -539,6 +586,9 @@ func (d *Display) drawUpDown(bins [][]float64, channelCount int, scale float64) 
 	edgeOffset := intMax((d.termWidth-((d.binSize*binCount)-d.spaceSize))/2, 0)
 
 	setCount := channelCount
+	if setCount < 1 || len(bins) < 1 {
+		return
+	}
 
 	for xBar := 0; xBar < binCount; xBar++ {
 
@@ -777,6 +827,9 @@ func (d *Display) drawLeftRight(bins [][]float64, channelCount int, scale float6
 	edgeOffset := intMax((d.termHeight-((d.binSize*binCount)-d.spaceSize))/2, 0)
 
 	setCount := channelCount
+	if setCount < 1 || len(bins) < 1 {
+		return
+	}
 
 	for xBar := 0; xBar < binCount; xBar++ {
 

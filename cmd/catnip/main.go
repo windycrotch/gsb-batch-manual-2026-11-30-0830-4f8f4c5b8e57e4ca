@@ -56,9 +56,12 @@ func main() {
 	var output processor.Output
 	output = display
 
+	var rawOutput *RawOutput
 	if cfg.useRawOutput {
-		rawOutput := NewRawOutput()
-		rawOutput.Init(cfg.sampleRate, cfg.sampleSize)
+		rawOutput = NewRawOutput()
+		if err := rawOutput.Init(cfg.sampleRate, cfg.sampleSize); err != nil {
+			chk(err, "failed to init raw output")
+		}
 		rawOutput.SetBinCount(cfg.rawOutputBins)
 		rawOutput.SetInvertDraw(cfg.invertDraw)
 		rawOutput.SetMirrorOutput(cfg.rawOutputMirror)
@@ -76,7 +79,7 @@ func main() {
 		UseThreaded:  cfg.useThreaded,
 		SetupFunc:    setupFunc(!cfg.useRawOutput, &cfg, display),
 		StartFunc:    startFunc(!cfg.useRawOutput, display),
-		CleanupFunc:  cleanupFunc(!cfg.useRawOutput, display),
+		CleanupFunc:  cleanupFunc(!cfg.useRawOutput, display, rawOutput),
 		Output:       output,
 		Windower:     window.Lanczos(),
 		Analyzer: dsp.NewAnalyzer(dsp.AnalyzerConfig{
@@ -130,14 +133,17 @@ func startFunc(isDisplay bool, display *graphic.Display) func(context.Context) (
 	}
 }
 
-func cleanupFunc(isDisplay bool, display *graphic.Display) func() error {
-	if !isDisplay {
-		return func() error { return nil }
-	}
-
+func cleanupFunc(isDisplay bool, display *graphic.Display, raw *RawOutput) func() error {
 	return func() error {
-		display.Stop()
-		display.Close()
+		if isDisplay {
+			display.Stop()
+			display.Close()
+		}
+
+		if raw != nil {
+			raw.Close()
+		}
+
 		return nil
 	}
 }

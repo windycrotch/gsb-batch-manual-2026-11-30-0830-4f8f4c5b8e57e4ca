@@ -17,10 +17,23 @@ type SetupFunc func() error
 type StartFunc func(ctx context.Context) (context.Context, error)
 type CleanupFunc func() error
 
+// Run builds and runs the analysis pipeline. It blocks until either the input
+// session ends or ctx is canceled.
+//
+// Every resource started by Run is torn down before it returns: the input
+// backend is closed, the audio session is stopped (via ctx cancellation), and
+// the processor goroutines are stopped. If setup fails at any point, anything
+// already started is cleaned up and the error is returned so the caller can
+// exit non-zero.
 func Run(cfg *Config, ctx context.Context) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+
+	// Derive a context we fully own so that returning from Run always cancels
+	// the audio session and the processor, even on error paths.
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	inputBuffers := input.MakeBuffers(cfg.ChannelCount, cfg.SampleSize)
 
@@ -48,6 +61,8 @@ func Run(cfg *Config, ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Close the backend no matter which path we leave by.
+	defer backend.Close()
 
 	sessConfig := input.SessionConfig{
 		FrameSize:  cfg.ChannelCount,
@@ -60,10 +75,15 @@ func Run(cfg *Config, ctx context.Context) error {
 	}
 
 	audio, err := backend.Start(sessConfig)
-	defer backend.Close()
-
 	if err != nil {
 		return errors.Wrap(err, "failed to start the input backend")
+	}
+
+	// Register cleanup before setup so that a partially-initialized pipeline
+	// (for example a display that got partway through Init) is still torn down
+	// when setup fails.
+	if cfg.CleanupFunc != nil {
+		defer cfg.CleanupFunc()
 	}
 
 	if cfg.SetupFunc != nil {
@@ -72,12 +92,8 @@ func Run(cfg *Config, ctx context.Context) error {
 		}
 	}
 
-	if cfg.CleanupFunc != nil {
-		defer cfg.CleanupFunc()
-	}
-
 	if cfg.StartFunc != nil {
-		if ctx, err = cfg.StartFunc(ctx); err != nil {
+		if runCtx, err = cfg.StartFunc(runCtx); err != nil {
 			return err
 		}
 	}
@@ -85,13 +101,15 @@ func Run(cfg *Config, ctx context.Context) error {
 	kickChan := make(chan bool, 1)
 	mu := &sync.Mutex{}
 
-	ctx = vis.Start(ctx, kickChan, mu)
+	procCtx := vis.Start(runCtx, kickChan, mu)
+
+	// Whatever happens below, make sure the processor is stopped and has no
+	// frame in flight before we return.
 	defer vis.Stop()
 
-	if err := audio.Start(ctx, inputBuffers, kickChan, mu); err != nil {
-		if !errors.Is(ctx.Err(), context.Canceled) {
-			return errors.Wrap(err, "failed to start input session")
-		}
+	err = audio.Start(procCtx, inputBuffers, kickChan, mu)
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(procCtx.Err(), context.Canceled) {
+		return errors.Wrap(err, "failed to start input session")
 	}
 
 	return nil
