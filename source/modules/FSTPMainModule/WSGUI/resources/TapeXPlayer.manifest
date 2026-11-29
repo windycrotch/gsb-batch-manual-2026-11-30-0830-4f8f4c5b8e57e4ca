@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" processorArchitecture="*" name="TapeXPlayer" type="win32"/>
+  <description>TapeXPlayer</description>
+  <!-- ComCtl32 v6: modern visual styles for Win32 dialogs -->
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
+                        processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <!-- DPI-UNAWARE on purpose. The app does not scale its SDL window/content to the monitor
+           DPI, so under PerMonitorV2 the video window came up half-size on a >100%-scaled display.
+           Declaring the process unaware lets Windows bitmap-scale the window up to the correct
+           physical size (slightly soft, but right-sized). Proper per-monitor scaling of the SDL
+           window is the cleaner long-term fix; this is the quick one the owner asked for. -->
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">false</dpiAware>
+    </windowsSettings>
+  </application>
+</assembly>
