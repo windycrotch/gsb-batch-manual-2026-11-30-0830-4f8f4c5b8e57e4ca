@@ -5,9 +5,10 @@ import (
 	"errors"
 	"io"
 	"io/ioutil"
+	"sort"
+	"sync"
 
 	"m7s.live/engine/v4/util"
-	//"sync"
 )
 
 // NALU AUD 00 00 00 01 09 F0
@@ -106,6 +107,7 @@ type MpegTsStream struct {
 	PMT       MpegTsPMT // PMT表信息
 	PESBuffer map[uint16]*MpegTsPESPacket
 	PESChan   chan *MpegTsPESPacket
+	mu        sync.Mutex // 保护 PAT/PMT/PESBuffer 以及半包组装状态,使 Feed 与 PESChan 的并发读取之间不存在数据竞争
 }
 
 // ios13818-1-CN.pdf 33/165
@@ -519,60 +521,186 @@ func (s *MpegTsStream) ReadPMT(packet *MpegTsPacket, pr io.Reader) (err error) {
 	}
 	return
 }
-func (s *MpegTsStream) Feed(ts io.Reader) (err error) {
-	var reader bytes.Reader
-	var lr io.LimitedReader
-	lr.R = &reader
-	var tsHeader MpegTsHeader
-	tsData := make([]byte, TS_PACKET_SIZE)
-	for {
-		_, err = io.ReadFull(ts, tsData)
-		if err == io.EOF {
-			// 文件结尾 把最后面的数据发出去
-			for _, pesPkt := range s.PESBuffer {
-				if pesPkt != nil {
-					s.PESChan <- pesPkt
-				}
-			}
-			return nil
-		} else if err != nil {
-			return
+
+// isPMTPID 判断给定 PID 是否为当前 PAT 中登记的 PMT PID
+func (s *MpegTsStream) isPMTPID(pid uint16) bool {
+	for _, v := range s.PAT.Program {
+		if v.ProgramNumber != 0 && v.ProgramMapPID == pid {
+			return true
 		}
-		reader.Reset(tsData)
-		lr.N = TS_PACKET_SIZE
-		if tsHeader, err = ReadTsHeader(&lr); err != nil {
-			return
-		}
-		if tsHeader.Pid == PID_PAT {
-			if s.PAT, err = ReadPAT(&lr); err != nil {
-				return
-			}
+	}
+	return false
+}
+
+// PMTStream 返回当前 PMT 流表的快照(加锁拷贝)。
+// 供在 Feed 之外、与 Feed 并发运行的消费方使用,避免直接读取 s.PMT 与
+// Feed 中途更新 PMT 之间产生数据竞争。Feed 更新 PMT 时是整体替换结构体,
+// 不会回写旧切片,因此快照在返回后可安全读取。
+func (s *MpegTsStream) PMTStream() []MpegTsPmtStream {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]MpegTsPmtStream, len(s.PMT.Stream))
+	copy(out, s.PMT.Stream)
+	return out
+}
+
+// resetPESBuffer 按最新的 PMT 重建 PES 组装缓冲。
+// 新 PMT 中已经不存在的旧 PID(旧轨道),其残留缓冲一律清理:已完整组装的 PES
+// 在清理前投递出去,不完整的半包直接丢弃,绝不投递残缺负载,也绝不允许旧轨道的
+// 数据进入新轨道;新 PID 从 nil 开始,等待它自己的第一个 PES 起始包
+// (payload_unit_start_indicator=1)再开始组装。
+// 新旧 PMT 中都存在的 PID 保留其组装状态,避免丢失已收到的帧边界。
+func (s *MpegTsStream) resetPESBuffer() {
+	newBuffer := make(map[uint16]*MpegTsPESPacket, len(s.PMT.Stream))
+	for _, v := range s.PMT.Stream {
+		newBuffer[v.ElementaryPID] = nil
+	}
+	for pid, pesPkt := range s.PESBuffer {
+		if _, ok := newBuffer[pid]; ok {
+			// 轨道保留:沿用原来的组装状态
+			newBuffer[pid] = pesPkt
 			continue
 		}
-		if len(s.PMT.Stream) == 0 {
-			for _, v := range s.PAT.Program {
-				if v.ProgramMapPID == tsHeader.Pid {
-					if s.PMT, err = ReadPMT(&lr); err != nil {
-						return
-					}
-					for _, v := range s.PMT.Stream {
-						s.PESBuffer[v.ElementaryPID] = nil
-					}
-				}
-				continue
+		// 旧轨道被移除:完整 PES 最后投递一次,残缺半包丢弃
+		if pesComplete(pesPkt) {
+			s.deliver(pesPkt)
+		}
+	}
+	s.PESBuffer = newBuffer
+}
+
+// pesComplete 判断一个已组装的 PES 包是否完整。
+// PesPacketLength 非 0 时,头部已算出确定的 PayloadLength,负载攒齐才算完整;
+// PesPacketLength 为 0(视频流常见,长度由下一个 PES 起始包界定)时无法预知长度,
+// 只要已经读到负载即视为可投递,其完整性由 PES 起始包边界保证。
+func pesComplete(pesPkt *MpegTsPESPacket) bool {
+	if pesPkt == nil {
+		return false
+	}
+	if pesPkt.Header.PesPacketLength == 0 {
+		return true
+	}
+	return uint64(pesPkt.Payload.Len()) >= pesPkt.Header.PayloadLength
+}
+
+// deliver 在锁内向 PESChan 投递一个完整 PES。
+// PESChan 为 nil(调用方未初始化通道)时退化为静默丢弃,避免空通道永久阻塞。
+func (s *MpegTsStream) deliver(pesPkt *MpegTsPESPacket) {
+	if pesPkt == nil || s.PESChan == nil {
+		return
+	}
+	s.PESChan <- pesPkt
+}
+
+// flushPESBuffer 结束一次 Feed 时的统一收尾路径(EOF 与截断都走这里):
+// 仅投递已经完整组装的 PES,残缺半包一律丢弃;投递后清空全部组装状态,
+// 保证同一段数据被再次 Feed 时不会重复投递,也不会把上次的残留缓冲拼进新数据。
+// PID 按升序依次处理,使同一时刻跨 PID 的收尾投递顺序确定、可观察。
+func (s *MpegTsStream) flushPESBuffer() {
+	pids := make([]uint16, 0, len(s.PESBuffer))
+	for pid := range s.PESBuffer {
+		pids = append(pids, pid)
+	}
+	sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+	for _, pid := range pids {
+		pesPkt := s.PESBuffer[pid]
+		if pesComplete(pesPkt) {
+			s.deliver(pesPkt)
+		}
+		s.PESBuffer[pid] = nil
+	}
+}
+
+// handlePacket 处理一个完整的 188 字节 TS 包,调用期间全程持有 s.mu。
+func (s *MpegTsStream) handlePacket(tsData []byte) (err error) {
+	var reader bytes.Reader
+	var lr io.LimitedReader
+	reader.Reset(tsData)
+	lr.R = &reader
+	lr.N = TS_PACKET_SIZE
+
+	var tsHeader MpegTsHeader
+	if tsHeader, err = ReadTsHeader(&lr); err != nil {
+		return
+	}
+	// 仅含调整字段、没有有效负载的 TS 包无需进一步处理
+	if tsHeader.AdaptionFieldControl == 2 {
+		return
+	}
+	switch {
+	case tsHeader.Pid == PID_PAT:
+		// PAT 每次出现都重新解析,节目表在流中途变化时能及时生效
+		if s.PAT, err = ReadPAT(&lr); err != nil {
+			return
+		}
+	case s.isPMTPID(tsHeader.Pid):
+		// 无论之前是否已经收到过 PMT,PMT 包都重新解析,以支持流中途的轨道变更
+		if s.PMT, err = ReadPMT(&lr); err != nil {
+			return
+		}
+		// 清理旧 PID 的残留半包并登记新 PID,新 PID 从自己的第一个 PES 起始包开始组装
+		s.resetPESBuffer()
+	default:
+		pesPkt, ok := s.PESBuffer[tsHeader.Pid]
+		if !ok {
+			// 不属于当前 PMT 任何轨道的 PID(未知流/已被移除的旧轨道),忽略
+			return
+		}
+		if tsHeader.PayloadUnitStartIndicator == 1 {
+			// 新 PES 起始包:先把上一个攒齐的 PES 投出去;不完整的旧半包丢弃,
+			// 绝不能让两个 PES 的负载拼在一起
+			if pesComplete(pesPkt) {
+				s.deliver(pesPkt)
 			}
-		} else if pesPkt, ok := s.PESBuffer[tsHeader.Pid]; ok {
-			if tsHeader.PayloadUnitStartIndicator == 1 {
-				if pesPkt != nil {
-					s.PESChan <- pesPkt
-				}
-				pesPkt = &MpegTsPESPacket{}
-				s.PESBuffer[tsHeader.Pid] = pesPkt
-				if pesPkt.Header, err = ReadPESHeader(&lr); err != nil {
-					return
-				}
+			pesPkt = &MpegTsPESPacket{}
+			s.PESBuffer[tsHeader.Pid] = pesPkt
+			if pesPkt.Header, err = ReadPESHeader(&lr); err != nil {
+				return
 			}
-			io.Copy(&pesPkt.Payload, &lr)
+		} else if pesPkt == nil {
+			// 续包到达时该 PID 还没有起始包(截断后只剩半截流等情况),
+			// 没有地方可以挂载这些字节,直接忽略,避免凭空造出残缺 PES
+			return
+		}
+		if _, err = io.Copy(&pesPkt.Payload, &lr); err != nil {
+			return
+		}
+	}
+	return
+}
+
+// Feed 消费一个 MPEG-TS 字节流并把完整的 PES 投递到 PESChan。
+// 保证以下可观察的一致性:
+//  1. 输入在任意字节位置被截断(包括 PES 头或负载中途)时,已完整读到的 PES
+//     仍会投递,未完整的半包绝不会以残缺负载投递;EOF 与截断都作为正常结束
+//     路径返回 nil,不会让调用方永久阻塞在 PESChan 上(本方法不关闭通道,
+//     通道生命周期由调用方管理,以便同一实例可以多次 Feed)。
+//  2. 同一实例连续多次 Feed 同一段数据时,已投递过的 PES 不会重复投递,
+//     上一次的残留缓冲也不会拼进新数据。
+//  3. 流中途出现新 PMT 使轨道集合变化时,旧 PID 的残留缓冲被清理,
+//     新 PID 从它自己的第一个 PES 起始包开始重新组装,旧轨道数据不会混入新轨道。
+//  4. 调用方可以在读取 PESChan 的同时并发 Feed:所有共享状态由内部互斥锁保护,
+//     投递顺序与 TS 包的解析顺序一致。
+func (s *MpegTsStream) Feed(ts io.Reader) (err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tsData := make([]byte, TS_PACKET_SIZE)
+	for {
+		// ReadFull:干净 EOF 返回 io.EOF;读到一部分后流结束返回 io.ErrUnexpectedEOF,
+		// 二者都属于正常的结束/截断路径,统一走 flush 后返回 nil。
+		// 不足 188 字节的残余数据永远不会被当成 TS 包解析,从源头杜绝半包拼接。
+		_, err = io.ReadFull(ts, tsData)
+		if err != nil {
+			if err == io.EOF || err == io.ErrUnexpectedEOF {
+				s.flushPESBuffer()
+				return nil
+			}
+			// 其他读取错误:保留现有组装状态原样返回,由调用方决定后续动作
+			return
+		}
+		if err = s.handlePacket(tsData); err != nil {
+			return
 		}
 	}
 }

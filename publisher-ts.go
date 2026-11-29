@@ -85,7 +85,7 @@ func (t *TSReader) ReadPES() {
 		switch pes.Header.StreamID & 0xF0 {
 		case mpegts.STREAM_ID_VIDEO:
 			if t.VideoTrack == nil {
-				for _, s := range t.PMT.Stream {
+				for _, s := range t.PMTStream() {
 					t.OnPmtStream(s)
 				}
 			}
@@ -94,7 +94,7 @@ func (t *TSReader) ReadPES() {
 			}
 		default:
 			if t.AudioTrack == nil {
-				for _, s := range t.PMT.Stream {
+				for _, s := range t.PMTStream() {
 					t.OnPmtStream(s)
 				}
 			}
