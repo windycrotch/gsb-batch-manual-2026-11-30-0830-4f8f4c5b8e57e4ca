@@ -2,10 +2,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"sync"
 	"time"
@@ -15,8 +12,6 @@ import (
 
 	"github.com/gorilla/websocket"
 )
-
-var aconf wcatools.AudioConfig
 
 // Server represents a remote audio server to connect to.
 type Server struct {
@@ -32,19 +27,20 @@ type Server struct {
 	RemoteDeviceID string
 	RemoteDevices  []wcatools.AudioConfig
 
-	settingsCh chan settingsRequest
+	// DeviceStates holds the runtime state ("Playing"/"Failed") of each
+	// playback device of the active session. Not persisted; reset whenever
+	// a session ends.
+	DeviceStates map[string]string
 
-	cancel context.CancelFunc
+	// ctl serializes connection intents (connect/disconnect/switch) and
+	// versions them. Shared across copies of this Server via pointer.
+	ctl *serverControl
 
-	ctx context.Context
+	// session is the currently active connection attempt, or nil. Guarded by
+	// serversMu; transitions are serialized by ctl.opMu.
+	session *connSession
 
 	infoCancel context.CancelFunc
-
-	// Runtime state. Guarded by the package-level serversMu, not by a
-	// per-Server mutex: ListServers hands out Server values by copy, so any
-	// lock stored here would be copied along with them and protect nothing.
-	players     map[string]*DevicePlayer // Map Key: DeviceID (or "default")
-	distributor *AudioDistributor
 }
 
 type settingsRequest struct {
@@ -57,6 +53,14 @@ var (
 	serverOrder []string
 	serversMu   sync.Mutex
 )
+
+// saveServerListConfigFn is indirected so tests can stub out persistence.
+var saveServerListConfigFn = SaveServerListConfig
+
+func saveServersAsync() {
+	fn := saveServerListConfigFn
+	go func() { _ = fn() }()
+}
 
 func ReorderServers(newOrder []string) {
 	serversMu.Lock()
@@ -80,280 +84,18 @@ func ReorderServers(newOrder []string) {
 
 	serverOrder = newOrder
 
-	go func() { _ = SaveServerListConfig() }()
-}
-
-func audioStartup(s *Server) {
-	connStatus <- ConnStatusMessage{ServerID: s.ID, StatusText: connStatuses.Connecting}
-
-	serversMu.Lock()
-	remoteDeviceID := s.RemoteDeviceID
-	if remoteDeviceID == "" {
-		remoteDeviceID = "default"
-	}
-
-	// Check availability before trying to connect
-	if remoteDeviceID != "default" && len(s.RemoteDevices) > 0 {
-		found := false
-		for _, d := range s.RemoteDevices {
-			if d.ID == remoteDeviceID {
-				found = true
-				break
-			}
-		}
-		if !found {
-			serversMu.Unlock()
-			connStatus <- ConnStatusMessage{ServerID: s.ID, StatusText: connStatuses.CaptureDeviceUnavailable}
-			return
-		}
-	}
-	serversMu.Unlock()
-
-	clientLogger.Infof("retrieving audio config from %s for device %s", s.Addr, remoteDeviceID)
-	conf, err := getAudioConfig(s.Addr, remoteDeviceID)
-	if err != nil {
-		connStatus <- ConnStatusMessage{ServerID: s.ID, StatusText: connStatuses.AudioConfigRetrievalFailed}
-		clientLogger.Errorf("getAudioConfig failed for %s: %v", s.Addr, err)
-		return
-	}
-
-	// Store in server
-	serversMu.Lock()
-	s.AudioConfig = conf
-	serversMu.Unlock()
-
-	// log the retrieved config at debug level (full JSON)
-	if cfgBytes, jerr := json.MarshalIndent(conf, "", "    "); jerr == nil {
-		clientLogger.Debugf("retrieved audio config from %s: %s", s.Addr, string(cfgBytes))
-	}
-
-	// create a cancellable context for this run
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel() // Ensure cleanup on exit
-
-	// store cancel so DisconnectServer can cancel
-	serversMu.Lock()
-	s.cancel = cancel
-	s.ctx = ctx
-	s.distributor = NewAudioDistributor()
-	// Copy devices to avoid holding lock during init
-	devices := make([]PlaybackDevice, len(s.PlaybackDevices))
-	copy(devices, s.PlaybackDevices)
-	serversMu.Unlock()
-
-	// PREPARE PLAYERS (Parallel)
-	// Initialize players before connecting to ensure no latency on start
-	srcSettings := pcmresample.Settings{
-		SampleRate: int(conf.SamplesPerSec),
-		Channels:   int(conf.Channels),
-		Format:     pcmresample.PCM32Float,
-	}
-
-	var prepared []*DevicePlayer
-	var preparedMu sync.Mutex
-	var wg sync.WaitGroup
-
-	for _, devCfg := range devices {
-		if !devCfg.Enabled {
-			continue
-		}
-		wg.Add(1)
-		go func(cfg PlaybackDevice) {
-			defer wg.Done()
-			p, err := NewDevicePlayer(ctx, cfg, s, srcSettings)
-			if err == nil {
-				preparedMu.Lock()
-				prepared = append(prepared, p)
-				preparedMu.Unlock()
-			} else {
-				clientLogger.Errorf("Failed to init player for %s: %v", cfg.Name, err)
-			}
-		}(devCfg)
-	}
-	wg.Wait()
-
-	// Check if context was cancelled during init (user clicked disconnect)
-	if ctx.Err() != nil {
-		return
-	}
-
-	// Connect Websocket
-	u := url.URL{Scheme: "ws", Host: s.Addr, Path: "/audio"}
-	q := u.Query()
-	q.Set("deviceID", remoteDeviceID)
-	u.RawQuery = q.Encode()
-
-	var wsConn *websocket.Conn
-	for i := 0; i < 5; i++ {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-		wsConn, _, err = websocket.DefaultDialer.Dial(u.String(), nil)
-		if err == nil {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if err != nil {
-		clientLogger.Errorf("websocket dial failed for %s: %v", s.Addr, err)
-		connStatus <- ConnStatusMessage{ServerID: s.ID, StatusText: connStatuses.ConnectionFailed}
-		return
-	}
-
-	// Close websocket on ctx cancellation to unblock reader goroutine
-	go func() {
-		<-ctx.Done()
-		_ = wsConn.Close()
-	}()
-
-	// Start Players
-	serversMu.Lock()
-	for _, p := range prepared {
-		ch := s.distributor.Subscribe(p)
-		s.players[p.config.DeviceID] = p
-
-		go func(dp *DevicePlayer, c <-chan []byte) {
-			if err := dp.Run(c); err != nil {
-				clientLogger.Errorf("Player %s stopped: %v", dp.config.Name, err)
-			}
-			s.distributor.Unsubscribe(dp)
-		}(p, ch)
-	}
-	serversMu.Unlock()
-
-	connStatus <- ConnStatusMessage{ServerID: s.ID, StatusText: connStatuses.Connected}
-
-	readErrCh := make(chan error, 1)
-
-	go func() {
-		defer wsConn.Close()
-
-		wsConn.SetPingHandler(func(appData string) error {
-			_ = wsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
-			return wsConn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
-		})
-
-		for {
-			_ = wsConn.SetReadDeadline(time.Now().Add(5 * time.Second))
-			_, m, err := wsConn.ReadMessage()
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				readErrCh <- err
-				return
-			}
-
-			// Broadcast audio data to all players
-			s.distributor.Broadcast(m)
-		}
-	}()
-
-	select {
-	case <-ctx.Done():
-		//Seems unnecessary for now, keeping just in case
-		//connStatus <- ConnStatusMessage{ServerID: s.ID, StatusText: connStatuses.Idle}
-	case err := <-readErrCh:
-		clientLogger.Errorf("Websocket read error: %v", err)
-		connStatus <- ConnStatusMessage{ServerID: s.ID, StatusText: connStatuses.ConnectionLost}
-	case req := <-s.settingsCh:
-		go func(req settingsRequest) {
-			serversMu.Lock()
-			// Update stored options so new players get them
-			s.ResampleOpts = req.opts
-
-			// Collect done channels
-			var chans []<-chan error
-			for _, p := range s.players {
-				chans = append(chans, p.UpdateResamplerAsync(req.opts))
-			}
-			serversMu.Unlock()
-
-			// Wait for all
-			var finalErr error
-			for _, c := range chans {
-				if err := <-c; err != nil {
-					finalErr = err
-				}
-			}
-
-			select {
-			case req.done <- finalErr:
-			default:
-			}
-		}(req)
-		// Continue loop
-		goto loop
-	}
-	return
-
-loop:
-	for {
-		select {
-		case <-ctx.Done():
-			connStatus <- ConnStatusMessage{ServerID: s.ID, StatusText: connStatuses.Idle}
-			return
-		case err := <-readErrCh:
-			clientLogger.Errorf("Websocket read error: %v", err)
-			connStatus <- ConnStatusMessage{ServerID: s.ID, StatusText: connStatuses.ConnectionLost}
-			return
-		case req := <-s.settingsCh:
-			go func(req settingsRequest) {
-				serversMu.Lock()
-				s.ResampleOpts = req.opts
-				var chans []<-chan error
-				for _, p := range s.players {
-					chans = append(chans, p.UpdateResamplerAsync(req.opts))
-				}
-				serversMu.Unlock()
-
-				var finalErr error
-				for _, c := range chans {
-					if err := <-c; err != nil {
-						finalErr = err
-					}
-				}
-				select {
-				case req.done <- finalErr:
-				default:
-				}
-			}(req)
-		}
-	}
-}
-
-func getAudioConfig(addr string, deviceID string) (wcatools.AudioConfig, error) {
-	// Use HTTP GET to the control endpoint to fetch audio config.
-	httpClient := &http.Client{Timeout: 3 * time.Second}
-	resp, err := httpClient.Get("http://" + addr + "/getAudioConfig?deviceID=" + deviceID)
-	if err != nil {
-		return wcatools.AudioConfig{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return wcatools.AudioConfig{}, fmt.Errorf("getAudioConfig returned status %d", resp.StatusCode)
-	}
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return wcatools.AudioConfig{}, err
-	}
-	var aconf wcatools.AudioConfig
-	if err := json.Unmarshal(respBytes, &aconf); err != nil {
-		return wcatools.AudioConfig{}, err
-	}
-	return aconf, nil
+	saveServersAsync()
 }
 
 func AddServer(ip, port string) (*Server, error) {
 	serversMu.Lock()
-	defer serversMu.Unlock()
 	//Ensures that a server can only be added once
 	id := fmt.Sprintf("%s:%s", ip, port)
 	if _, exists := servers[id]; exists {
+		defer serversMu.Unlock()
 		return servers[id], nil
 	}
+	serversMu.Unlock()
 
 	// Initial connection check
 	serverInfo, conn, err := checkConnection(id)
@@ -389,16 +131,18 @@ func AddServer(ip, port string) (*Server, error) {
 		Status:          connStatuses.Idle,
 		ResampleOpts:    clientConfig.DefaultResampleOpts,
 		PlaybackDevices: initialDevices,
-		settingsCh:      make(chan settingsRequest, 1),
-		cancel:          nil,
+		DeviceStates:    make(map[string]string),
+		ctl:             newServerControl(),
 		infoCancel:      infoCancel,
-		players:         make(map[string]*DevicePlayer),
 	}
+
+	serversMu.Lock()
 	servers[id] = s
 	serverOrder = append(serverOrder, id)
+	serversMu.Unlock()
 
 	go maintainInfoConnection(infoCtx, s, conn)
-	go func() { _ = SaveServerListConfig() }()
+	saveServersAsync()
 
 	return s, nil
 }
@@ -452,13 +196,14 @@ func maintainInfoConnection(ctx context.Context, s *Server, conn *websocket.Conn
 			if err := conn.ReadJSON(&info); err != nil {
 				return
 			}
+			var lostDevice bool
 			serversMu.Lock()
 			s.Hostname = info.Hostname
 			s.RemoteDevices = info.AudioDevices
 
-			// Check if currently selected remote device is still available
-			// Only if we are currently streaming (s.cancel != nil)
-			if s.cancel != nil {
+			// Check if currently selected remote device is still available.
+			// Only if we are currently streaming (a session is active).
+			if s.session != nil {
 				targetID := s.RemoteDeviceID
 				if targetID == "" {
 					targetID = "default"
@@ -476,16 +221,17 @@ func maintainInfoConnection(ctx context.Context, s *Server, conn *websocket.Conn
 					}
 				}
 
-				if !found {
-					// Device lost!
-					go func(serverID string) {
-						// Disconnect and update status
-						DisconnectServer(serverID)
-						connStatus <- ConnStatusMessage{ServerID: serverID, StatusText: connStatuses.CaptureDeviceUnavailable}
-					}(s.ID)
-				}
+				lostDevice = !found
 			}
 			serversMu.Unlock()
+
+			if lostDevice {
+				// The remote capture device disappeared mid-connection: stop
+				// playback and surface a recognizable status instead of going
+				// silently quiet.
+				gen := disconnectServer(s)
+				sendConnStatus(s.ID, gen, connStatuses.CaptureDeviceUnavailable)
+			}
 			app.emitEvent("serversUpdated", ListServers())
 		}
 	}()
@@ -518,15 +264,16 @@ func UpdateServerSettings(id string, opts pcmresample.Options) error {
 	done := make(chan error, 1)
 	req := settingsRequest{opts: opts, done: done}
 
-	serverStatus := s.Status
-	settingsCh := s.settingsCh
+	sess := s.session
 	serversMu.Unlock()
 
-	go func() { _ = SaveServerListConfig() }()
+	saveServersAsync()
 
-	if serverStatus != connStatuses.Connected {
+	if sess == nil || !sess.connected.Load() {
 		return nil
 	}
+
+	settingsCh := sess.settingsCh
 
 	// Try to send
 	select {
@@ -561,37 +308,54 @@ func UpdateServerSettings(id string, opts pcmresample.Options) error {
 
 func RemoveServer(id string) {
 	serversMu.Lock()
-	defer serversMu.Unlock()
-	if s, ok := servers[id]; ok {
-		// ensure disconnect
-		if s.cancel != nil {
-			s.cancel()
-			s.cancel = nil
-		}
-		if s.infoCancel != nil {
-			s.infoCancel()
-			s.infoCancel = nil
-		}
+	s, ok := servers[id]
+	if ok {
 		delete(servers, id)
-
 		for i, oid := range serverOrder {
 			if oid == id {
 				serverOrder = append(serverOrder[:i], serverOrder[i+1:]...)
 				break
 			}
 		}
-
-		go func() { _ = SaveServerListConfig() }()
 	}
+	serversMu.Unlock()
+
+	if !ok {
+		return
+	}
+
+	// Stop the active session, if any, and wait for it to release devices.
+	s.ctl.opMu.Lock()
+	s.ctl.gen.Add(1)
+	stopSession(s)
+	s.ctl.opMu.Unlock()
+
+	if s.infoCancel != nil {
+		s.infoCancel()
+		s.infoCancel = nil
+	}
+
+	saveServersAsync()
 }
 
 func ListServers() []Server {
 	serversMu.Lock()
 	defer serversMu.Unlock()
 	out := make([]Server, 0, len(servers))
+	appendServer := func(s *Server) {
+		cp := *s
+		// Deep-copy the runtime device states so the frontend never reads a
+		// map that is concurrently updated.
+		states := make(map[string]string, len(s.DeviceStates))
+		for k, v := range s.DeviceStates {
+			states[k] = v
+		}
+		cp.DeviceStates = states
+		out = append(out, cp)
+	}
 	for _, id := range serverOrder {
 		if s, ok := servers[id]; ok {
-			out = append(out, *s)
+			appendServer(s)
 		}
 	}
 	if len(out) != len(servers) {
@@ -599,7 +363,7 @@ func ListServers() []Server {
 		out = make([]Server, 0, len(servers))
 		for id, s := range servers {
 			serverOrder = append(serverOrder, id)
-			out = append(out, *s)
+			appendServer(s)
 		}
 	}
 	return out
@@ -632,7 +396,7 @@ func ReconnectServer(id string) error {
 	serversMu.Unlock()
 
 	go maintainInfoConnection(infoCtx, s, conn)
-	go func() { _ = SaveServerListConfig() }()
+	saveServersAsync()
 	app.emitEvent("serversUpdated", ListServers())
 
 	return nil
@@ -641,28 +405,41 @@ func ReconnectServer(id string) error {
 func ConnectServer(id string) error {
 	serversMu.Lock()
 	s, ok := servers[id]
+	serversMu.Unlock()
 	if !ok {
-		serversMu.Unlock()
 		return fmt.Errorf("server not found")
 	}
-	//s.cancel will be set in audioStartup when connection starts
-	serversMu.Unlock()
-	go audioStartup(s)
+
+	// Serialized with DisconnectServer/SetServerRemoteDevice: the last intent
+	// wins. Any previous session is fully torn down before the new one starts.
+	s.ctl.opMu.Lock()
+	sess := replaceSession(s)
+	s.ctl.opMu.Unlock()
+
+	go runSession(s, sess)
 	return nil
+}
+
+// disconnectServer stops the server's active session and returns the new
+// generation so callers can tag follow-up status messages with it.
+func disconnectServer(s *Server) uint64 {
+	s.ctl.opMu.Lock()
+	defer s.ctl.opMu.Unlock()
+	gen := s.ctl.gen.Add(1)
+	stopSession(s)
+	return gen
 }
 
 func DisconnectServer(id string) error {
 	serversMu.Lock()
-	defer serversMu.Unlock()
 	s, ok := servers[id]
+	serversMu.Unlock()
 	if !ok {
 		return fmt.Errorf("server not found")
 	}
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
-	}
-	connStatus <- ConnStatusMessage{ServerID: s.ID, StatusText: connStatuses.Idle}
+
+	gen := disconnectServer(s)
+	sendConnStatus(id, gen, connStatuses.Idle)
 	return nil
 }
 
@@ -678,20 +455,19 @@ func InitDeviceMonitor() {
 func AddPlaybackDevice(serverID, deviceID string) error {
 	serversMu.Lock()
 	s, ok := servers[serverID]
-	serversMu.Unlock()
 	if !ok {
+		serversMu.Unlock()
 		return fmt.Errorf("server not found")
 	}
-
-	serversMu.Lock()
-	defer serversMu.Unlock()
 
 	// Check if already exists
 	for _, d := range s.PlaybackDevices {
 		if d.DeviceID == deviceID {
+			serversMu.Unlock()
 			return nil
 		}
 	}
+	serversMu.Unlock()
 
 	// Get Device Name
 	name := "Unknown Device"
@@ -706,45 +482,63 @@ func AddPlaybackDevice(serverID, deviceID string) error {
 		Enabled:   true,
 		IsDefault: false,
 	}
+
+	serversMu.Lock()
 	s.PlaybackDevices = append(s.PlaybackDevices, newDev)
+	sess := s.session
+	serversMu.Unlock()
 
-	// If connected, start player
-	if s.Status == connStatuses.Connected && s.distributor != nil && s.ctx != nil {
-		srcSettings := pcmresample.Settings{
-			SampleRate: int(s.AudioConfig.SamplesPerSec),
-			Channels:   int(s.AudioConfig.Channels),
-			Format:     pcmresample.PCM32Float,
-		}
+	saveServersAsync()
 
-		player, err := NewDevicePlayer(s.ctx, newDev, s, srcSettings)
-		if err != nil {
-			clientLogger.Errorf("Failed to start player for new device: %v", err)
-		} else {
-			ch := s.distributor.Subscribe(player)
-			s.players[deviceID] = player
-
-			go func(p *DevicePlayer, c <-chan []byte) {
-				if err := p.Run(c); err != nil {
-					clientLogger.Errorf("Player %s stopped: %v", p.config.Name, err)
-				}
-				s.distributor.Unsubscribe(p)
-			}(player, ch)
-		}
+	// If connected, start a player for the new device. A failure here only
+	// marks this device as failed; other devices keep playing.
+	if sess != nil && sess.connected.Load() {
+		startSessionPlayer(s, sess, newDev)
 	}
-	go func() { _ = SaveServerListConfig() }()
 	return nil
+}
+
+// startSessionPlayer creates and starts a player for one device on an active
+// session. Player initialization happens outside serversMu so a slow or
+// failing device cannot block other servers or devices.
+func startSessionPlayer(s *Server, sess *connSession, dev PlaybackDevice) {
+	srcSettings := pcmresample.Settings{
+		SampleRate: int(sess.audioConfig.SamplesPerSec),
+		Channels:   int(sess.audioConfig.Channels),
+		Format:     pcmresample.PCM32Float,
+	}
+
+	serversMu.Lock()
+	opts := s.ResampleOpts
+	serversMu.Unlock()
+
+	player, err := devicePlayerFactory(sess.ctx, dev, opts, srcSettings)
+	if err != nil {
+		clientLogger.Errorf("Failed to start player for device %s: %v", dev.Name, err)
+		setDeviceState(s.ID, sess.gen, dev.DeviceID, DeviceStateFailed)
+		return
+	}
+
+	serversMu.Lock()
+	if s.session != sess || sess.ctx.Err() != nil {
+		// Session was replaced while we were initializing; this player
+		// belongs to no session and must not start.
+		serversMu.Unlock()
+		player.Stop()
+		return
+	}
+	sess.attachPlayer(s, player)
+	serversMu.Unlock()
+	setDeviceState(s.ID, sess.gen, dev.DeviceID, DeviceStatePlaying)
 }
 
 func RemovePlaybackDevice(serverID, deviceID string) error {
 	serversMu.Lock()
 	s, ok := servers[serverID]
-	serversMu.Unlock()
 	if !ok {
+		serversMu.Unlock()
 		return fmt.Errorf("server not found")
 	}
-
-	serversMu.Lock()
-	defer serversMu.Unlock()
 
 	// Remove from config
 	found := -1
@@ -755,31 +549,36 @@ func RemovePlaybackDevice(serverID, deviceID string) error {
 		}
 	}
 	if found == -1 {
+		serversMu.Unlock()
 		return nil
 	}
-
-	// If playing, stop player
-	if p, ok := s.players[deviceID]; ok {
-		p.cancel()                   // Stop the loop
-		s.distributor.Unsubscribe(p) // Ensure unsubscribe
-		delete(s.players, deviceID)
-	}
-
 	s.PlaybackDevices = append(s.PlaybackDevices[:found], s.PlaybackDevices[found+1:]...)
-	go func() { _ = SaveServerListConfig() }()
+
+	// If playing, stop the player of this device only
+	if sess := s.session; sess != nil {
+		sess.mu.Lock()
+		if p, ok := sess.players[deviceID]; ok {
+			p.Stop()
+			sess.distributor.Unsubscribe(p)
+			delete(sess.players, deviceID)
+		}
+		sess.mu.Unlock()
+	}
+	delete(s.DeviceStates, deviceID)
+	serversMu.Unlock()
+
+	saveServersAsync()
+	app.emitEvent("serversUpdated", ListServers())
 	return nil
 }
 
 func UpdatePlaybackDevice(serverID, deviceID string, enabled bool, volume float32) error {
 	serversMu.Lock()
 	s, ok := servers[serverID]
-	serversMu.Unlock()
 	if !ok {
+		serversMu.Unlock()
 		return fmt.Errorf("server not found")
 	}
-
-	serversMu.Lock()
-	defer serversMu.Unlock()
 
 	// Update Config
 	var targetDev *PlaybackDevice
@@ -792,44 +591,46 @@ func UpdatePlaybackDevice(serverID, deviceID string, enabled bool, volume float3
 		}
 	}
 	if targetDev == nil {
+		serversMu.Unlock()
 		return fmt.Errorf("device not found in server config")
 	}
+	devCopy := *targetDev
 
 	// Update Runtime
-	if p, ok := s.players[deviceID]; ok {
-		// Update Volume
-		p.SetVolume(volume)
-
-		// Handle Enabled/Disabled
-		if !enabled {
-			p.cancel()
-			s.distributor.Unsubscribe(p)
-			delete(s.players, deviceID)
+	sess := s.session
+	if sess != nil {
+		sess.mu.Lock()
+		p, playing := sess.players[deviceID]
+		if playing {
+			p.SetVolume(volume)
+			if !enabled {
+				p.Stop()
+				sess.distributor.Unsubscribe(p)
+				delete(sess.players, deviceID)
+			}
 		}
-	} else if enabled && s.Status == connStatuses.Connected && s.ctx != nil {
-		// Enable: Start Player
-		srcSettings := pcmresample.Settings{
-			SampleRate: int(s.AudioConfig.SamplesPerSec),
-			Channels:   int(s.AudioConfig.Channels),
-			Format:     pcmresample.PCM32Float,
-		}
+		sess.mu.Unlock()
+	}
+	if !enabled {
+		// Clearing also covers a device that is currently marked failed.
+		delete(s.DeviceStates, deviceID)
+	}
+	serversMu.Unlock()
 
-		player, err := NewDevicePlayer(s.ctx, *targetDev, s, srcSettings)
-		if err != nil {
-			clientLogger.Errorf("Failed to start player for device %s: %v", targetDev.Name, err)
-		} else {
-			ch := s.distributor.Subscribe(player)
-			s.players[deviceID] = player
+	saveServersAsync()
 
-			go func(p *DevicePlayer, c <-chan []byte) {
-				if err := p.Run(c); err != nil {
-					clientLogger.Errorf("Player %s stopped: %v", p.config.Name, err)
-				}
-				s.distributor.Unsubscribe(p)
-			}(player, ch)
+	// Enabling a device that has no player (disabled before, or its
+	// initialization failed earlier) starts one now; this is also how a
+	// failed device recovers.
+	if enabled && sess != nil && sess.connected.Load() {
+		sess.mu.Lock()
+		_, playing := sess.players[deviceID]
+		sess.mu.Unlock()
+		if !playing {
+			startSessionPlayer(s, sess, devCopy)
 		}
 	}
-	go func() { _ = SaveServerListConfig() }()
+	app.emitEvent("serversUpdated", ListServers())
 	return nil
 }
 
@@ -841,25 +642,19 @@ func SetServerRemoteDevice(id string, deviceID string) error {
 		return fmt.Errorf("server not found")
 	}
 	s.RemoteDeviceID = deviceID
+	hasSession := s.session != nil
 	serversMu.Unlock()
 
-	go func() { _ = SaveServerListConfig() }()
+	saveServersAsync()
 
-	// If connected (audio streaming), restart connection to switch device
-	serversMu.Lock()
-	isPlaying := s.cancel != nil
-	serversMu.Unlock()
-
-	if isPlaying {
-		if err := DisconnectServer(id); err != nil {
-			clientLogger.Errorf("Failed to disconnect for device switch: %v", err)
-		}
-		// Small delay to ensure cleanup. Just a safety, might not be needed
-		time.Sleep(100 * time.Millisecond)
-		if err := ConnectServer(id); err != nil {
-			clientLogger.Errorf("Failed to reconnect for device switch: %v", err)
-			return err
-		}
+	// If connected (audio streaming), atomically switch the session to the
+	// new device: the old session is fully torn down before the new one
+	// starts, so two sessions can never write to the same device at once.
+	if hasSession {
+		s.ctl.opMu.Lock()
+		sess := replaceSession(s)
+		s.ctl.opMu.Unlock()
+		go runSession(s, sess)
 	}
 
 	return nil

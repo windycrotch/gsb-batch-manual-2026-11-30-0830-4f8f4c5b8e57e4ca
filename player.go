@@ -16,17 +16,17 @@ import (
 )
 
 type AudioDistributor struct {
-	subscribers map[*DevicePlayer]chan []byte
+	subscribers map[devicePlayer]chan []byte
 	mu          sync.RWMutex
 }
 
 func NewAudioDistributor() *AudioDistributor {
 	return &AudioDistributor{
-		subscribers: make(map[*DevicePlayer]chan []byte),
+		subscribers: make(map[devicePlayer]chan []byte),
 	}
 }
 
-func (d *AudioDistributor) Subscribe(p *DevicePlayer) chan []byte {
+func (d *AudioDistributor) Subscribe(p devicePlayer) chan []byte {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	ch := make(chan []byte, 200) // Buffer for some jitter
@@ -34,7 +34,7 @@ func (d *AudioDistributor) Subscribe(p *DevicePlayer) chan []byte {
 	return ch
 }
 
-func (d *AudioDistributor) Unsubscribe(p *DevicePlayer) {
+func (d *AudioDistributor) Unsubscribe(p devicePlayer) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if ch, ok := d.subscribers[p]; ok {
@@ -57,9 +57,29 @@ func (d *AudioDistributor) Broadcast(data []byte) {
 	}
 }
 
+// devicePlayer is the handle a connSession uses to drive one playback device.
+// *DevicePlayer is the production implementation; tests substitute fakes via
+// devicePlayerFactory.
+type devicePlayer interface {
+	// Run renders audio from inputCh until the player is stopped, the
+	// channel is closed, or the device fails.
+	Run(inputCh <-chan []byte) error
+	SetVolume(vol float32)
+	UpdateResamplerAsync(opts pcmresample.Options) <-chan error
+	// Stop cancels the player; Run returns promptly afterwards.
+	Stop()
+	deviceID() string
+	deviceName() string
+}
+
+// devicePlayerFactory creates one player for one playback device. It is a
+// variable so tests can inject fake devices instead of real sound cards.
+var devicePlayerFactory = func(ctx context.Context, cfg PlaybackDevice, opts pcmresample.Options, src pcmresample.Settings) (devicePlayer, error) {
+	return NewDevicePlayer(ctx, cfg, opts, src)
+}
+
 type DevicePlayer struct {
 	config       PlaybackDevice
-	server       *Server
 	cancel       context.CancelFunc
 	ctx          context.Context
 	resampleOpts pcmresample.Options
@@ -71,7 +91,7 @@ type DevicePlayer struct {
 	swapCh      chan *pcmresample.Resampler
 }
 
-func NewDevicePlayer(ctx context.Context, cfg PlaybackDevice, s *Server, src pcmresample.Settings) (*DevicePlayer, error) {
+func NewDevicePlayer(ctx context.Context, cfg PlaybackDevice, opts pcmresample.Options, src pcmresample.Settings) (*DevicePlayer, error) {
 	ctx, cancel := context.WithCancel(ctx)
 
 	// We can't know exact device format without activating it.
@@ -121,7 +141,7 @@ func NewDevicePlayer(ctx context.Context, cfg PlaybackDevice, s *Server, src pcm
 		Format:     pcmresample.PCM32Float,
 	}
 
-	resampler, err := pcmresample.NewResampler(src, dst, s.ResampleOpts)
+	resampler, err := pcmresample.NewResampler(src, dst, opts)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -130,10 +150,9 @@ func NewDevicePlayer(ctx context.Context, cfg PlaybackDevice, s *Server, src pcm
 
 	return &DevicePlayer{
 		config:       cfg,
-		server:       s,
 		ctx:          ctx,
 		cancel:       cancel,
-		resampleOpts: s.ResampleOpts,
+		resampleOpts: opts,
 		srcSettings:  src,
 		dstSettings:  dst,
 		resampler:    resampler,
@@ -236,6 +255,12 @@ func (dp *DevicePlayer) Run(inputCh <-chan []byte) error {
 	// Input buffer from channel
 	var recvBuf []byte
 
+	// errStreak counts consecutive render-API failures; a persistently
+	// failing device (e.g. unplugged) makes Run return an error instead of
+	// spinning silently forever.
+	var errStreak int
+	const maxErrStreak = 200
+
 	// Main Loop
 	for {
 		select {
@@ -256,14 +281,23 @@ func (dp *DevicePlayer) Run(inputCh <-chan []byte) error {
 
 		// Render Logic
 		if err = ac3.GetCurrentPadding(&padding); err != nil {
+			errStreak++
+			if errStreak > maxErrStreak {
+				return fmt.Errorf("GetCurrentPadding failed repeatedly, device likely removed: %w", err)
+			}
 			time.Sleep(time.Millisecond)
 			continue
 		}
 		availableFrameSize = bufferFrameSize - padding
 		if err = arc.GetBuffer(availableFrameSize, &data); err != nil {
+			errStreak++
+			if errStreak > maxErrStreak {
+				return fmt.Errorf("GetBuffer failed repeatedly, device likely removed: %w", err)
+			}
 			time.Sleep(time.Millisecond)
 			continue
 		}
+		errStreak = 0
 		if data == nil {
 			time.Sleep(time.Millisecond)
 			continue
@@ -385,4 +419,17 @@ func (dp *DevicePlayer) UpdateResamplerAsync(opts pcmresample.Options) <-chan er
 	}()
 
 	return done
+}
+
+// Stop cancels the player's context; Run returns promptly afterwards.
+func (dp *DevicePlayer) Stop() {
+	dp.cancel()
+}
+
+func (dp *DevicePlayer) deviceID() string {
+	return dp.config.DeviceID
+}
+
+func (dp *DevicePlayer) deviceName() string {
+	return dp.config.Name
 }

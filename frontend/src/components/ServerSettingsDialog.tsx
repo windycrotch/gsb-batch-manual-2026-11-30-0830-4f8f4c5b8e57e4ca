@@ -160,6 +160,7 @@ export function ServerSettingsDialog({ server }: ServerSettingsDialogProps) {
                                                 device={device}
                                                 serverID={server.ID}
                                                 isAvailable={isAvailable}
+                                                runtimeState={server.DeviceStates?.[device.deviceID]}
                                             />
                                         );
                                     })}
@@ -260,7 +261,7 @@ const SelectItem = ({ children, value, ...props }: any) => {
     );
 };
 
-const PlaybackDeviceRow = ({ device, serverID, isAvailable }: { device: PlaybackDevice, serverID: string, isAvailable: boolean }) => {
+const PlaybackDeviceRow = ({ device, serverID, isAvailable, runtimeState }: { device: PlaybackDevice, serverID: string, isAvailable: boolean, runtimeState?: string }) => {
     const [localVolume, setLocalVolume] = useState(device.volume);
     const [isLoading, setIsLoading] = useState(false);
     const [isEnabled, setIsEnabled] = useState(device.enabled);
@@ -316,6 +317,8 @@ const PlaybackDeviceRow = ({ device, serverID, isAvailable }: { device: Playback
                             {device.name}
                             {device.isDefault && <span className="ml-2 text-[10px] bg-primary/20 text-primary px-1.5 py-0.5 rounded-full">System Default</span>}
                             {!isAvailable && !device.isDefault && <span className="ml-2 text-[10px] bg-red-500/20 text-red-500 px-1.5 py-0.5 rounded-full">Unavailable</span>}
+                            {runtimeState === "Playing" && <span className="ml-2 text-[10px] bg-green-500/20 text-green-500 px-1.5 py-0.5 rounded-full">Playing</span>}
+                            {runtimeState === "Failed" && <span className="ml-2 text-[10px] bg-red-500/20 text-red-500 px-1.5 py-0.5 rounded-full" title="This device failed. Other devices are unaffected. Toggle it off and on to retry.">Failed</span>}
                         </span>
                     </div>
                 </div>

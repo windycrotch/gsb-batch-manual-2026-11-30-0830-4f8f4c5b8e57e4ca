@@ -8,6 +8,10 @@ var connStatus = make(chan ConnStatusMessage, 100)
 type ConnStatusMessage struct {
 	ServerID   string `json:"serverId"`
 	StatusText string `json:"statusText"`
+	// Gen identifies the connection generation that produced this update.
+	// Updates from superseded generations are dropped so a stale session
+	// can never overwrite the status of a newer one. Not sent to the UI.
+	Gen uint64 `json:"-"`
 }
 
 type ConnStatuses struct {
@@ -38,9 +42,10 @@ func connStatusUpdater(ctx context.Context) {
 	for {
 		select {
 		case msg := <-connStatus:
-			// Update server registry status under lock so snapshots reflect current state
+			// Update server registry status under lock so snapshots reflect current state.
+			// Stale updates from superseded connection generations are dropped.
 			serversMu.Lock()
-			if s, ok := servers[msg.ServerID]; ok {
+			if s, ok := servers[msg.ServerID]; ok && s.ctl != nil && s.ctl.gen.Load() == msg.Gen {
 				s.Status = msg.StatusText
 			}
 			serversMu.Unlock()

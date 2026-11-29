@@ -34,6 +34,12 @@ tasks:
     cmds:
       - wails3 dev -config ./build/config.yml -port {{.VITE_PORT}}
 
+  test:
+    summary: Runs the backend tests (uses a local mock sender, no sound card needed)
+    cmds:
+      - cmd: mkdir -p frontend/dist && ([ -f frontend/dist/index.html ] || echo '<html></html>' > frontend/dist/index.html)
+      - go test ./...
+
   install:msix:tools:
     summary: Installs tools required for Windows MSIX packaging
     cmds:

@@ -66,6 +66,13 @@ export interface Server {
     "AudioConfig": wcatools$0.AudioConfig;
     "RemoteDeviceID": string;
     "RemoteDevices": wcatools$0.AudioConfig[] | null;
+
+    /**
+     * DeviceStates holds the runtime state ("Playing"/"Failed") of each
+     * playback device of the active session. Not persisted; reset whenever
+     * a session ends.
+     */
+    "DeviceStates": Record<string, string> | null;
 }
 
 /**

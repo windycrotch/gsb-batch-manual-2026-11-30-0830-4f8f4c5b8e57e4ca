@@ -125,6 +125,35 @@ Release archives are created with `.\create_prod_bundle_with_licenses.ps1`: it c
 third-party licenses and zips `build/bin/AudioOverIP.exe` into
 `build/bin/AudioOverIP_release-Windows_x64.zip`.
 
+### Testing & local verification
+
+The receiver's connection lifecycle (connect, remote device switch, disconnect/reconnect,
+per-device failure and recovery) is covered by Go tests that run entirely against a local
+mock sender — no real sound card or external service required:
+
+```bash
+# frontend/dist must exist for the embed in main.go; any placeholder works for tests
+mkdir -p frontend/dist && [ -f frontend/dist/index.html ] || echo '<html></html>' > frontend/dist/index.html
+go test ./...
+```
+
+For manual, end-to-end verification on one machine, a standalone mock sender is included.
+It serves the same `/info`, `/getAudioConfig` and `/audio` endpoints as the real sender
+but streams a locally generated sine wave:
+
+```bash
+go run ./cmd/mockserver -addr 127.0.0.1:18080
+```
+
+Then add `127.0.0.1` port `18080` in the app's Receiver Mode and connect. The mock exposes
+two capture devices (`mock-speakers` at 440 Hz, `mock-mic` at 660 Hz), so remote device
+switching is audible. To simulate a capture device disappearing mid-connection:
+
+```bash
+curl "http://127.0.0.1:18080/admin/removeDevice?id=mock-mic"   # receiver shows "Capture Device Unavailable"
+curl "http://127.0.0.1:18080/admin/addDevice?id=mock-mic&name=Mock+Mic&freq=660"
+curl "http://127.0.0.1:18080/admin/devices"                    # list current devices
+```
 
 ## Tech Stack
 

@@ -126,9 +126,8 @@ func LoadConfig() error {
 			ResampleOpts:    p.ResampleOpts,
 			PlaybackDevices: p.PlaybackDevices,
 			RemoteDeviceID:  p.RemoteDeviceID,
-			settingsCh:      make(chan settingsRequest, 1),
-			cancel:          nil,
-			players:         make(map[string]*DevicePlayer),
+			DeviceStates:    make(map[string]string),
+			ctl:             newServerControl(),
 		}
 
 		// If no devices, add default
