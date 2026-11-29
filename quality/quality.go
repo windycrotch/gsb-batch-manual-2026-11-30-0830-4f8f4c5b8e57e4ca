@@ -196,7 +196,11 @@ type clipResult struct {
 	decoded int
 }
 
-// Measure computes VMAF of dist against ref.
+// Measure computes VMAF of dist against ref. Cancelling ctx stops the
+// measurement as soon as possible: no new clip is scored, Progress is not
+// called again, and the error wraps ctx.Err() (context.Canceled or
+// context.DeadlineExceeded) — never a partial result, whatever the
+// cancellation surfaced as (a decoder killed mid-stream, a short read).
 func (m *Meter) Measure(
 	ctx context.Context,
 	ref, dist Input,
@@ -214,6 +218,13 @@ func (m *Meter) Measure(
 		res, err = r.exact(ctx)
 	} else {
 		res, err = r.sampled(ctx)
+	}
+
+	// A cancelled measurement fails with the cancellation, whatever it was
+	// doing when it fired: anything else is a symptom, and a pass that
+	// finished anyway — possibly on partial clips — is no success.
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("quality: %w", ctx.Err())
 	}
 
 	if err != nil {
@@ -403,8 +414,15 @@ type run struct {
 	mu sync.Mutex
 	// reporting serialises the Progress callback (see notify).
 	reporting sync.Mutex
-	scored    int
-	decoded   int
+	// ctx is the context of the measurement, set when it starts scoring:
+	// once cancelled, Progress is not called again.
+	ctx context.Context
+	// reported is the highest frame count reported so far: FramesScored
+	// never goes back, even when the exact pass of a fallback recounts
+	// frames the sampling rounds already reported.
+	reported int
+	scored   int
+	decoded  int
 	// plans counts the decoding plans used, for reporting.
 	plans map[string]int
 	// sourceCAMBI is CAMBI on the reference at the banded frames, by frame
@@ -426,6 +444,7 @@ func (r *run) exact(
 
 	r.mu.Lock()
 	r.scored, r.live = 0, true
+	r.ctx = ctx
 	r.mu.Unlock()
 
 	clips, workers, threads := r.exactPlan(st)
@@ -466,6 +485,10 @@ func (r *run) exact(
 func (r *run) sampled(
 	ctx context.Context,
 ) (*Result, error) {
+	r.mu.Lock()
+	r.ctx = ctx
+	r.mu.Unlock()
+
 	workers, threads := r.parallelism()
 
 	scoreClips := func(ctx context.Context, clips []clip, round int) ([]clipResult, error) {
@@ -605,7 +628,9 @@ func (r *run) report(
 
 // notify reports progress, one report at a time: clips are scored by
 // several workers, and a callback collecting what it is told must not be
-// entered twice at once.
+// entered twice at once. A cancelled measurement reports nothing more —
+// workers may still be finishing clips they started — and the frame count
+// never goes back over the life of the measurement.
 func (r *run) notify(
 	p Progress,
 ) {
@@ -615,6 +640,16 @@ func (r *run) notify(
 
 	r.reporting.Lock()
 	defer r.reporting.Unlock()
+
+	if r.ctx != nil && r.ctx.Err() != nil {
+		return
+	}
+
+	if p.FramesScored < r.reported {
+		p.FramesScored = r.reported
+	} else {
+		r.reported = p.FramesScored
+	}
 
 	r.opts.Progress(p)
 }

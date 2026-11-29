@@ -9,6 +9,21 @@ The release notes of each GitHub release are taken from its section here
 
 ## [Unreleased]
 
+### Fixed
+
+- **A cancelled VMAF measurement stops promptly and reports the
+  cancellation.** Cancelling the context of `quality.Meter.Measure` no
+  longer lets queued clips start scoring nor lets finished ones push more
+  `Progress` callbacks: the frame count on the dashboard stops where it
+  was. The returned error wraps `context.Canceled` (or
+  `context.DeadlineExceeded`), so a cancellation is told apart from a
+  decode failure or a frame rate mismatch — previously it could surface
+  as "too few frames decoded", and a cancelled fixed-budget measurement
+  (`--sample`) could even return a partial estimate as a success. The
+  reported frame count no longer goes back when sampling falls back to
+  exact scoring. A measurement cancelled then started again on the same
+  Meter completes normally.
+
 ## [1.4.1] - 2026-10-29
 
 ### Fixed

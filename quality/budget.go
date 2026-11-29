@@ -336,6 +336,11 @@ func sampleBudget(
 ) (sampleOutcome, error) {
 	out := sampleOutcome{rounds: 1}
 
+	// A cancelled measurement scores nothing and gets no estimate.
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
+
 	results, err := score(ctx, pendingClips(strata), out.rounds)
 	if err != nil {
 		return out, err

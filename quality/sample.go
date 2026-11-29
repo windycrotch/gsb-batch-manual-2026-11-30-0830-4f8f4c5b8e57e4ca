@@ -71,6 +71,11 @@ func sample(
 	var out sampleOutcome
 
 	for {
+		// A cancelled measurement starts no new round.
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+
 		out.rounds++
 
 		results, err := score(ctx, pendingClips(strata), out.rounds)

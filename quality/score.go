@@ -32,6 +32,11 @@ func (r *run) score(
 		return nil, nil
 	}
 
+	// A cancelled measurement starts no new clip scoring.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	jobs := r.newJobs(clips)
 	results := make([]clipResult, len(clips))
 	collect := func(cr clipResult, idx int) {
@@ -49,6 +54,18 @@ func (r *run) score(
 	}
 
 	if err != nil {
+		// Cancellation is the cause of whatever failed: report it instead
+		// of its symptoms (a decoder killed mid-stream, a short decode).
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		return nil, err
+	}
+
+	// A decoder that does not honour the cancellation can let a pass
+	// complete on partial clips: a cancelled pass never succeeds.
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -116,6 +133,13 @@ func (r *run) work(
 	}
 
 	for job := range queue {
+		// A cancelled measurement scores no new clip: the ones in flight
+		// finish, the rest of the queue is dropped. The dispatcher stops
+		// too (its sends select on ctx), so nothing blocks on this worker.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		cr, err := score(job)
 		<-slots
 
